@@ -1,2 +1,7 @@
-# ride-with-me
-Ride with me is an evolvable ride-hailing ecosystem exploring scalable backend architecture, distributed systems, real-time processing, and advanced software engineering practices.
+# Ride With Me
+Ride With Me is an evolvable ride-hailing ecosystem exploring scalable backend architecture, distributed systems, real-time processing, and advanced software engineering practices.
+
+**This project is primarily handcrafted through traditional software engineering, with minimal AI assistance. The goal is to get my hands dirty again, sharpen my engineering skills, and revisit the fundamentals of building software from the ground up.**
+
+## Index:
+1. [Data Model](./docs/DATA_MODEL.md)
