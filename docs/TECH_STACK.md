@@ -17,6 +17,7 @@
             - CRUD for lookups + Caching (Will read through cache)
             - Reporting for payment & invoices (Accountant management)
             - Users management (block and unblock)
+            - Ride management
         2. User
             - Identity [Login/Register/Forget-Password]
             - Profile [Get/Update]
