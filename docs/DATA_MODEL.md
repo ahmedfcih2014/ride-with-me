@@ -6,7 +6,7 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 ## ProfileLevel
 - id ObjectID
 - name String
-- benefits Array<String>
+- benefits Array[String]
 
 ## ProfileType
 - id ObjectID
@@ -32,6 +32,7 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 - mobileCountry Country
 - password String
 - profileType ProfileType
+- isActive bBoolean
 
 ## PassengerProfile
 - id ObjectID
@@ -44,6 +45,7 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 - user User
 - pictureUrl String
 - level ProfileLevel
+- availableForRides Boolean
 - carMake CarMake
 - carManufacturerYear Number
 - carType CarType
@@ -93,6 +95,7 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 - discount Number, vat excluded
 - grandTotal Number, = (total - discount) + vat
 - status ENUM [Draft (Ride before arrived), Pending, Paid]
+- paymentMethod ENUM [cash, online]
 - paymentTransaction PaymentTransaction, nullable at default
 
 ## PaymentTransaction
