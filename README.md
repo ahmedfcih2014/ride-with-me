@@ -4,6 +4,7 @@ Ride With Me is an evolvable ride-hailing ecosystem exploring scalable backend a
 **This project is primarily handcrafted through traditional software engineering, with minimal AI assistance. The goal is to get my hands dirty again, sharpen my engineering skills, and revisit the fundamentals of building software from the ground up.**
 
 ## Index:
+0. [SRS](./docs/SRS.md)
 1. [Tech Stack](./docs/TECH_STACK.md)
 2. [Data Model](./docs/DATA_MODEL.md)
 3. [Functionalities](./docs/FUNCTIONALITIES.md)
