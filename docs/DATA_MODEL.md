@@ -74,6 +74,9 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 - dropoffPoint Point
 - distanceMile Number
 - extraWaitingMinute Number
+- acceptedPrice Number, the driver's offer accepted by the passenger (must be >= `milePrice` x `distanceMile`), used in the invoice
+- rateCar Number, nullable, 1..5 set by passenger after completion
+- rateDriver Number, nullable, 1..5 set by passenger after completion
 - status ENUM [Created, Pending, WaitingDriver, DriverArrived, Ongoing, Arrived, Completed, Cancelled, Rated]
 
 ## Admin
