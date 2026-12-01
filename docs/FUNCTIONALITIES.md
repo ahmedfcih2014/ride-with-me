@@ -36,6 +36,8 @@
 5. Driver
     - Update my current location
     - Go offline/online
+    - My cancellation invoices (list & details)
+    - Settle invoice(s) online: one, several or all unpaid in a single payment (unpaid invoices never block the driver)
 6. Invoices (Payment)
     - My Invoices (list & details)
     - Paid invoice online if there any one not paid, one by one

@@ -132,11 +132,11 @@ Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellatio
 - grandTotal Number, = (total - discount) + vat
 - status ENUM [Draft (Ride before arrived), Pending, Paid]
 - paymentMethod ENUM [cash, online], copied from `Ride.paymentMethod`; always `online` for Cancellation invoices
-- paymentTransaction PaymentTransaction, nullable at default
+- paymentTransaction PaymentTransaction, nullable at default. Several invoices may share one transaction when a driver settles them together.
 
 ## PaymentTransaction
 - id ULID
-- amount Number
+- amount Number, sum of the `grandTotal` of the linked invoice(s)
 - userId String
 - gatewayReference String
 - status ENUM [Pending, Paid, Rejected, Refunded]
