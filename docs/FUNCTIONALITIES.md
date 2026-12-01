@@ -8,6 +8,7 @@
 
 1. On ride started -> draft invoice
 2. On ride completed -> start payment if ride paid online
+3. On ride cancelled after driver assigned -> unpaid cancellation invoice for whoever cancelled
 
 # APIs
 
@@ -19,10 +20,12 @@
         2. Drivers
     - Ride management (view)
     - CRUD for admins
+    - Upgrade/downgrade profile level (Manager, Accountant)
+    - CRUD for promotions (Manager, Accountant)
 2. Identity
     - Login
     - Register
-    - Forget-Password
+    - Forget-Password (OTP via fake SMS gateway that logs the OTP)
 3. Profile, passenger/driver
     - Get
     - Update

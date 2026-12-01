@@ -1,5 +1,5 @@
 We'll use document based db + SQL DB.<br>
-When we need the schemaless paradiagm will depends on documents, and when needs for ACID and its common concepts will depends on SQL
+When we need the schemaless paradigm will depends on documents, and when needs for ACID and its common concepts will depends on SQL
 
 # Documents
 
@@ -32,7 +32,7 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 - mobileCountry Country
 - password String
 - profileType ProfileType
-- isActive bBoolean
+- isActive Boolean
 
 ## PassengerProfile
 - id ObjectID
@@ -57,12 +57,20 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 - milePrice Number
 - waitingMinutesIncluded Number
 - extraWaitingMinutePrice Number, should calculated once the driver in pickup point + the `waitingMinutesIncluded` passed and the passenger didn't picked in.
-- cancellationPassengerFees Number, added to next trip
-- cancellationDriverFees Number, deducted from his next trip
+- cancellationPassengerFees Number, charged to the passenger as an unpaid Cancellation invoice
+- cancellationDriverFees Number, charged to the driver as an unpaid Cancellation invoice
+
+## Promotion
+- id ObjectID
+- code String, unique
+- discountPercentage Number, 0..100, applied on the invoice `total` (VAT excluded)
+- cappedDiscount Number, max discount amount per invoice
+
+General for now (any passenger can use any code); expected to evolve (validity dates, usage limits, targeting by level, ...).
 
 ## Point
-- lat String
-- lng String
+- lat String, kept as String so no precision is lost/missed (converted to Number only for calculations)
+- lng String, same as `lat`
 
 ## Ride
 - id ObjectID
@@ -77,7 +85,30 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 - acceptedPrice Number, the driver's offer accepted by the passenger (must be >= `milePrice` x `distanceMile`), used in the invoice
 - rateCar Number, nullable, 1..5 set by passenger after completion
 - rateDriver Number, nullable, 1..5 set by passenger after completion
+- paymentMethod ENUM [cash, online], chosen by the passenger at request time
+- promotion Promotion, nullable, optional code entered by the passenger at request time
+- promotionSnapshot Json, nullable, copy of the promotion at request time (like `rideTypeSnapshot`)
 - status ENUM [Created, Pending, WaitingDriver, DriverArrived, Ongoing, Arrived, Completed, Cancelled, Rated]
+
+## RideOffer
+- id ObjectID
+- ride Ride
+- driver DriverProfile
+- price Number, must be >= `milePrice` x `distanceMile` from `rideTypeSnapshot`
+- isAccepted Boolean
+- createdAt Date
+- expiresAt Date, nullable. Set to `createdAt` + 15 minutes; a MongoDB TTL index on it deletes offers not accepted in time. On accept it is unset, so the accepted offer lives forever.
+
+## RideStatusAudit
+- id ObjectID
+- ride Ride
+- fromStatus ENUM (Ride status), nullable for the first record (`Created`)
+- toStatus ENUM (Ride status)
+- actor ENUM [Passenger, Driver, System]
+- actorId String, nullable (null when actor is System)
+- createdAt Date
+
+Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellation reason is stored.
 
 ## Admin
 - id ObjectID
@@ -93,12 +124,14 @@ When we need the schemaless paradiagm will depends on documents, and when needs 
 ## Invoice
 - id ULID
 - rideId String
+- userId String, the user who owes the invoice (passenger for Ride invoices, the cancelling passenger or driver for Cancellation invoices)
+- type ENUM [Ride, Cancellation]
 - total Number, vat excluded
 - vat Number
-- discount Number, vat excluded
+- discount Number, vat excluded, = min(`total` x `discountPercentage` / 100, `cappedDiscount`) from `Ride.promotionSnapshot`, 0 if none (always 0 for Cancellation)
 - grandTotal Number, = (total - discount) + vat
 - status ENUM [Draft (Ride before arrived), Pending, Paid]
-- paymentMethod ENUM [cash, online]
+- paymentMethod ENUM [cash, online], copied from `Ride.paymentMethod`; always `online` for Cancellation invoices
 - paymentTransaction PaymentTransaction, nullable at default
 
 ## PaymentTransaction
