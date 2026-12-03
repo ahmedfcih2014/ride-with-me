@@ -86,7 +86,7 @@ Requirement IDs: `FR-<module>-<n>`. Priority: **M** = Must, **S** = Should.
 | FR-IDN-3 | Passwords shall be stored hashed, never in plain text. | M |
 | FR-IDN-4 | The system shall allow login with mobile + password and return an access token. | M |
 | FR-IDN-5 | Blocked users (`isActive = false`) shall not be able to log in. | M |
-| FR-IDN-6 | The system shall provide a forget-password flow that verifies ownership of the mobile number by OTP before allowing a reset. The OTP is sent through an SMS gateway interface; in v1 a **fake SMS gateway** only writes the OTP to the application log. The OTP is kept in Redis with a short TTL (5 minutes) and is single-use. | M |
+| FR-IDN-6 | The system shall provide a forget-password flow that verifies ownership of the mobile number by OTP before allowing a reset. The OTP is sent through an SMS gateway interface; in v1 a **fake SMS gateway** only writes the OTP to the application log. The OTP is kept in Redis with a short TTL (5 minutes) and is single-use. At most 3 OTP requests per mobile per hour and 5 verify attempts per OTP; a verified OTP returns a single-use reset token (10 minutes) that the reset step requires. The response to an OTP request does not reveal whether the mobile is registered. | M |
 | FR-IDN-7 | On registration, the system shall create the matching PassengerProfile or DriverProfile with the default ProfileLevel. | M |
 | FR-IDN-8 | Admins shall log in separately with username + password. | M |
 
@@ -115,11 +115,11 @@ Requirement IDs: `FR-<module>-<n>`. Priority: **M** = Must, **S** = Should.
 | FR-RID-1 | Passenger shall be able to request a ride by selecting a ride type, pickup point, drop-off point, payment method (`cash` or `online`), and optionally a promotion code. An unknown code shall be rejected; a valid one is stored with a `promotionSnapshot`. | M |
 | FR-RID-2 | A ride request shall be rejected if the passenger is blocked, already has an active ride, or has any unpaid invoice. | M |
 | FR-RID-3 | On creation, the ride shall store `rideTypeSnapshot` (a copy of the ride type's pricing at request time). | M |
-| FR-RID-4 | On request, the system shall notify (SSE) the nearest drivers: online, not on an active ride, and within **3 miles** of the pickup point (Redis GEO radius search). | M |
+| FR-RID-4 | On request, the system shall notify (SSE) the nearest drivers: online, not on an active ride, and within **3 miles** of the pickup point (Redis GEO radius search). If no driver is found, the ride stays Pending and the passenger is notified (SSE); drivers who come online later do not receive rides that are already Pending. | M |
 | FR-RID-5 | Driver offers shall be pushed (SSE) to the passenger as they arrive. | M |
 | FR-RID-6 | Passenger shall be able to accept one non-expired offer, assigning that driver to the ride and saving the offered amount as the ride's `acceptedPrice`. Other offers become void and expire. The accepted offer is kept permanently. | M |
 | FR-RID-7 | Passenger shall be notified (SSE) when the driver arrives at pickup, starts the ride, and completes the ride. | M |
-| FR-RID-8 | Extra waiting minutes shall be counted from when the driver arrives at pickup plus `waitingMinutesIncluded`, until the ride starts, and charged at `extraWaitingMinutePrice`. | M |
+| FR-RID-8 | Extra waiting minutes shall be counted from when the driver arrives at pickup plus `waitingMinutesIncluded`, until the ride starts, and charged at `extraWaitingMinutePrice`. They are computed once at ride start from the `RideStatusAudit` timestamps (`DriverArrived` → `Ongoing`), rounded up to whole minutes. | M |
 | FR-RID-9 | Passenger shall be able to cancel a ride. If a driver was already assigned, an unpaid **Cancellation** invoice for `cancellationPassengerFees` (from the ride type snapshot) shall be created for the passenger; per FR-RID-2 they must pay it before requesting a new ride. | M |
 | FR-RID-10 | Passenger shall be able to view their current active ride. | M |
 | FR-RID-11 | Passenger and driver shall be able to list their rides and view ride details. | M |
@@ -151,7 +151,7 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | FR-INV-1 | On ride started, the system shall publish an event that creates a **Draft** invoice for the ride. | M |
 | FR-INV-2 | On ride completed, the invoice shall be finalized: `total` = `acceptedPrice` + (`extraWaitingMinute` × `extraWaitingMinutePrice`); `discount` = min(`total` × `discountPercentage` / 100, `cappedDiscount`) from the ride's `promotionSnapshot` (0 if none); `grandTotal = (total − discount) + vat`. | M |
 | FR-INV-3 | For **cash** rides, the invoice shall be marked **Paid** on ride completion. | M |
-| FR-INV-4 | For **online** rides, on completion the system shall publish an event that starts payment; invoice becomes **Pending** until a gateway result is received. | M |
+| FR-INV-4 | For **online** rides, on completion the system shall publish an event that starts payment; invoice becomes **Pending** until a gateway result is received. Starting payment creates a gateway checkout session and pushes its payment link to the passenger (SSE). A Pending invoice blocks the passenger's next ride request (FR-RID-2) until paid. | M |
 | FR-INV-5 | A PaymentTransaction shall be recorded for each online payment attempt with gateway reference and status (Pending, Paid, Rejected, Refunded). | M |
 | FR-INV-6 | On successful payment, the invoice shall be marked **Paid** and linked to the transaction. | M |
 | FR-INV-7 | Passenger shall be able to list their invoices and view details. | M |
@@ -180,12 +180,14 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | SSE | Passenger requests a ride | Nearest drivers receive the request |
 | SSE | Driver submits offer | Passenger receives the offer |
 | SSE | Driver arrived / ride started / ride completed | Passenger is notified |
-| Pub/Sub | Ride assigned (offer accepted) | Driver module marks the driver busy |
+| SSE | No driver found in range | Passenger is notified; the ride stays Pending |
+| SSE | Offer accepted / ride cancelled | Assigned driver notified; other offering drivers told the ride is closed; the other party told of a cancellation |
+| SSE | Online payment needed / succeeded / failed | Passenger (or settling driver) receives the payment link and the result |
 | Pub/Sub | Ride started | Invoice module creates Draft invoice |
-| Pub/Sub | Ride completed | Invoice finalized; online payment started if paid online. Driver module marks the driver free |
-| Pub/Sub | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user. Driver module marks the driver free |
+| Pub/Sub | Ride completed | Invoice finalized; online payment started if paid online |
+| Pub/Sub | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user |
 
-All pub/sub events are published by the Ride module. Ride affects invoices only through these events; publishers, consumers and module interfaces are in [ARCHITECTURE.md §1.3](ARCHITECTURE.md#13-cross-module-interfaces).
+All pub/sub events are published by the Ride module and consumed by the Invoice module. Ride affects invoices only through these events. Driver busy / free is set by synchronous calls from Ride, not by events. Module interfaces are in [ARCHITECTURE.md §1.3](ARCHITECTURE.md#13-cross-module-interfaces) and the flows in [ARCHITECTURE.md §2](ARCHITECTURE.md#2-main-flows).
 
 ---
 
@@ -196,7 +198,7 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 |---|---|
 | MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin |
 | MySQL | Invoice, PaymentTransaction |
-| Redis | Cached lookups, driver live locations (geo index), busy-driver set, pub/sub channels, forget-password OTPs (TTL) |
+| Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, pub/sub channels, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
 
 Each entity has exactly one owning backend module; see [DATA_MODEL.md](DATA_MODEL.md#ownership) and [ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership).
 
@@ -205,7 +207,8 @@ Rules:
 - DR-1a. `Ride.acceptedPrice` holds the accepted driver offer and is the base of the invoice; it must be ≥ `milePrice × distanceMile`.
 - DR-1b. `Ride.rateCar` and `Ride.rateDriver` are nullable until the passenger rates the ride.
 - DR-1c. Driver live locations are kept only in Redis (GEO index keyed by driver profile ID), not in MongoDB.
-- DR-1i. The Driver module keeps a Redis **busy set** of drivers on an active ride: added on `ride assigned`, removed on `ride completed` / `ride cancelled`. Nearest-driver search (FR-RID-4) and the go-offline check (FR-DRV-3) read this set, not the Ride collection.
+- DR-1i. The Driver module keeps a Redis **busy set** of drivers on an active ride. Ride adds the driver atomically when an offer is accepted (`reserve`, which fails if the driver is offline or already busy) and removes them when the ride is completed or cancelled (`release`). A Redis **last-seen** set drops drivers whose location was not updated for 60 s from search. Nearest-driver search (FR-RID-4) and the go-offline check (FR-DRV-3) read these sets, not the Ride collection.
+- DR-1j. `Ride.active` is true until the ride is `Completed` or `Cancelled`; a unique partial index on (`passenger`, `active = true`) enforces one active ride per passenger (FR-RID-2).
 - DR-2. Invoice IDs and PaymentTransaction IDs are ULIDs; `rideId` / `userId` reference Mongo ObjectIDs as strings.
 - DR-1d. `Point.lat` / `Point.lng` are stored as String so no precision is lost; they are converted to numbers only for calculations.
 - DR-1e. `RideOffer` documents carry `expiresAt` (created + 15 min) with a MongoDB TTL index, so unaccepted offers are deleted automatically. Accepting an offer unsets `expiresAt`, so it is kept forever.
@@ -252,7 +255,7 @@ Rules:
 | NFR-8 | Reliability | Financial operations (invoice, payment transaction) shall be ACID (MySQL). |
 | NFR-9 | Reliability | Event handlers shall be idempotent (e.g. a ride never gets two invoices). |
 | NFR-10 | Reliability | SSE clients shall reconnect automatically and fetch current state via REST. |
-| NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules). |
+| NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Auth (token guards), Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules). |
 | NFR-12 | Usability | Apps shall be responsive and usable on mobile browsers. |
 | NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and payment status changes shall be timestamped. |
 

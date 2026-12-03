@@ -6,9 +6,9 @@ Each entity is read and written only by its owning backend module; other modules
 
 | Module | Entities |
 |---|---|
-| Identity | Users, Admin, OTP (Redis) |
+| Identity | Users, Admin, OTPs, OTP rate counters, password reset tokens (Redis) |
 | Profile | PassengerProfile, DriverProfile |
-| Driver | Driver live locations (Redis GEO), busy-driver set (Redis) |
+| Driver | Redis: `drivers:geo` (live locations), `drivers:lastseen`, `drivers:busy` ([ARCHITECTURE.md §2.3](ARCHITECTURE.md#23-driver-online-location-updates-offline)) |
 | Ride | Ride, RideOffer, RideStatusAudit |
 | Invoice / Payment | Invoice, PaymentTransaction |
 | Promotion (shared) | Promotion |
@@ -102,6 +102,7 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - promotion Promotion, nullable, optional code entered by the passenger at request time
 - promotionSnapshot Json, nullable, copy of the promotion at request time (like `rideTypeSnapshot`)
 - status ENUM [Created, Pending, WaitingDriver, DriverArrived, Ongoing, Arrived, Completed, Cancelled, Rated]
+- active Boolean, true from `Created` until the ride becomes `Completed` or `Cancelled`. A unique partial index on (`passenger`) where `active = true` guarantees one active ride per passenger, even for two requests sent at once.
 
 ## RideOffer
 - id ObjectID
