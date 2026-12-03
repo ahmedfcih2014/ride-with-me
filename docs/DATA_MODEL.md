@@ -1,6 +1,19 @@
 We'll use document based db + SQL DB.<br>
 When we need the schemaless paradigm will depends on documents, and when needs for ACID and its common concepts will depends on SQL
 
+# Ownership
+Each entity is read and written only by its owning backend module; other modules use that module's exported methods or events ([ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules)).
+
+| Module | Entities |
+|---|---|
+| Identity | Users, Admin, OTP (Redis) |
+| Profile | PassengerProfile, DriverProfile |
+| Driver | Driver live locations (Redis GEO), busy-driver set (Redis) |
+| Ride | Ride, RideOffer, RideStatusAudit |
+| Invoice / Payment | Invoice, PaymentTransaction |
+| Promotion (shared) | Promotion |
+| Lookup (shared) | ProfileLevel, ProfileType, Country, CarType, CarMake, RideType (+ Redis cache) |
+
 # Documents
 
 ## ProfileLevel

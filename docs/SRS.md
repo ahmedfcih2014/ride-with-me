@@ -4,7 +4,7 @@
 | Item | Value |
 |---|---|
 | Version | 1.0 (Draft) |
-| Source documents | [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md) |
+| Source documents | [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md), [ARCHITECTURE.md](ARCHITECTURE.md) |
 
 ---
 
@@ -42,7 +42,8 @@ Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (val
  Driver App    ─┼── REST + SSE ── NestJS ─┼── MySQL    (tables: invoices, payment transactions)
  Admin Portal  ─┘                         ├── Redis    (cache + pub/sub + driver GEO)
                                           ├── Google Maps (geo, distance, maps)
-                                          └── Payment Gateway (online payments)
+                                          ├── Payment Gateway (online payments)
+                                          └── SMS Gateway (OTP; fake/log-only in v1)
 ```
 - **MongoDB** stores schemaless/document entities.
 - **MySQL** stores financial entities that require ACID guarantees.
@@ -179,9 +180,12 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | SSE | Passenger requests a ride | Nearest drivers receive the request |
 | SSE | Driver submits offer | Passenger receives the offer |
 | SSE | Driver arrived / ride started / ride completed | Passenger is notified |
+| Pub/Sub | Ride assigned (offer accepted) | Driver module marks the driver busy |
 | Pub/Sub | Ride started | Invoice module creates Draft invoice |
-| Pub/Sub | Ride completed | Invoice finalized; online payment started if paid online |
-| Pub/Sub | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user |
+| Pub/Sub | Ride completed | Invoice finalized; online payment started if paid online. Driver module marks the driver free |
+| Pub/Sub | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user. Driver module marks the driver free |
+
+All pub/sub events are published by the Ride module. Ride affects invoices only through these events; publishers, consumers and module interfaces are in [ARCHITECTURE.md §1.3](ARCHITECTURE.md#13-cross-module-interfaces).
 
 ---
 
@@ -192,13 +196,16 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 |---|---|
 | MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin |
 | MySQL | Invoice, PaymentTransaction |
-| Redis | Cached lookups, driver live locations (geo index), pub/sub channels, forget-password OTPs (TTL) |
+| Redis | Cached lookups, driver live locations (geo index), busy-driver set, pub/sub channels, forget-password OTPs (TTL) |
+
+Each entity has exactly one owning backend module; see [DATA_MODEL.md](DATA_MODEL.md#ownership) and [ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership).
 
 Rules:
 - DR-1. A ride keeps a `rideTypeSnapshot` so later price changes do not affect existing rides.
 - DR-1a. `Ride.acceptedPrice` holds the accepted driver offer and is the base of the invoice; it must be ≥ `milePrice × distanceMile`.
 - DR-1b. `Ride.rateCar` and `Ride.rateDriver` are nullable until the passenger rates the ride.
 - DR-1c. Driver live locations are kept only in Redis (GEO index keyed by driver profile ID), not in MongoDB.
+- DR-1i. The Driver module keeps a Redis **busy set** of drivers on an active ride: added on `ride assigned`, removed on `ride completed` / `ride cancelled`. Nearest-driver search (FR-RID-4) and the go-offline check (FR-DRV-3) read this set, not the Ride collection.
 - DR-2. Invoice IDs and PaymentTransaction IDs are ULIDs; `rideId` / `userId` reference Mongo ObjectIDs as strings.
 - DR-1d. `Point.lat` / `Point.lng` are stored as String so no precision is lost; they are converted to numbers only for calculations.
 - DR-1e. `RideOffer` documents carry `expiresAt` (created + 15 min) with a MongoDB TTL index, so unaccepted offers are deleted automatically. Accepting an offer unsets `expiresAt`, so it is kept forever.
@@ -222,6 +229,7 @@ Rules:
 - **Google Maps**: geocoding, map rendering, distance (miles) between points.
 - **Payment Gateway**: create payment, receive callback/webhook with result; references stored in `gatewayReference`.
 - **SMS Gateway**: send OTP. v1 uses a fake implementation behind the same interface that writes the message to the log; a real provider can replace it later.
+- All three are reached only through adapters in the backend **Gateways** module ([ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership)).
 
 ### 5.3 Communication Interfaces
 - REST over HTTPS (JSON).
@@ -244,7 +252,7 @@ Rules:
 | NFR-8 | Reliability | Financial operations (invoice, payment transaction) shall be ACID (MySQL). |
 | NFR-9 | Reliability | Event handlers shall be idempotent (e.g. a ride never gets two invoices). |
 | NFR-10 | Reliability | SSE clients shall reconnect automatically and fetch current state via REST. |
-| NFR-11 | Maintainability | Backend organized into NestJS modules: Identity, Profile, Ride, Driver, Invoice/Payment, Admin. |
+| NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules). |
 | NFR-12 | Usability | Apps shall be responsive and usable on mobile browsers. |
 | NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and payment status changes shall be timestamped. |
 
