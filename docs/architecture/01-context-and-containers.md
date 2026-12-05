@@ -80,6 +80,8 @@ flowchart TB
 
 ## 1.3 Decisions
 
+Recorded in [ADR-0001](adr/0001-modular-monolith-api-worker.md).
+
 | Question | Decision | Why |
 |---|---|---|
 | One app or several services? | **Modular monolith**: one NestJS codebase and image, with the module boundaries of [§2](02-backend-modules.md) (own data, exported methods or events only, no cycles). | One team, one release; accept, reserve and status changes need in-process calls and shared transactions with tight latency (NFR-1, NFR-2). The boundaries keep extraction possible later: **Invoice** is the first candidate, since it already talks to the rest only through events and two read methods. |

@@ -6,6 +6,8 @@ How the **Realtime** sub-module delivers SSE when the backend runs on more than 
 
 ## 6.1 Decisions
 
+Recorded in [ADR-0003](adr/0003-sse-for-server-push.md) (SSE itself) and [ADR-0014](adr/0014-sse-fanout-and-replay-buffer.md) (fan-out and replay).
+
 | Concern | Decision | Why |
 |---|---|---|
 | Routing a push to the right instance | **Redis pub/sub, one channel per user** (`sse:notify:<userId>`). An instance subscribes to a user's channel while it holds at least one connection of that user, and unsubscribes when the last one closes. | Redis delivers only to instances that hold the user, so the subscription list **is** the connection registry; nothing else needs to be kept in step. No sticky sessions are needed at the load balancer. |

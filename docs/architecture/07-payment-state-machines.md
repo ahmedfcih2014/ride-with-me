@@ -4,6 +4,8 @@
 
 Statuses, transitions, guards and who triggers each one (Report 2 A7). Both machines live in MySQL and are owned by Invoice; every transition below is one MySQL transaction (FR-INV-9).
 
+Recorded in [ADR-0015](adr/0015-payment-attempt-lifecycle.md); the cancellation fee model in [ADR-0011](adr/0011-cancellation-fee-as-invoice.md).
+
 ## 7.1 Rules for Every Transition
 
 - **Conditional update:** `UPDATE ... SET status = :to WHERE id = :id AND status = :from` after `SELECT ... FOR UPDATE`. Zero rows changed means another request already moved it: the caller treats it as a duplicate (webhooks, events) or returns 409 (user requests).

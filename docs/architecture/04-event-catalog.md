@@ -6,6 +6,8 @@ Domain events between backend modules (Report 2 A4). SSE pushes to clients are *
 
 ## 4.1 Decision: Transactional Outbox + Redis Streams
 
+Recorded in [ADR-0012](adr/0012-outbox-and-redis-streams.md).
+
 | Option | Verdict | Why |
 |---|---|---|
 | Redis pub/sub | Rejected | Fire-and-forget: a message is lost if no subscriber is connected at that moment or the subscriber crashes while handling it. A lost `ride.completed` or `ride.cancelled` means a missing invoice (breaks NFR-9 and the money path). |

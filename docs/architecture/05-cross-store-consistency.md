@@ -6,6 +6,8 @@ Consistency between MongoDB, MySQL and Redis (Report 2 A5). No transaction spans
 
 ## 5.1 Where an Action Writes to Two Stores
 
+The approach is recorded in [ADR-0013](adr/0013-forward-only-saga-and-reconciliation.md).
+
 | Action | Stores | Pattern | Normal path | If a step is lost (crash, lost message) |
 |---|---|---|---|---|
 | Ride status change → invoice (start, complete, cancel) | Mongo (Ride) → MySQL (Invoice) | **Choreographed saga, forward recovery only**, through the outbox ([§4](04-event-catalog.md)) | Outbox in the same Mongo transaction, at-least-once delivery, idempotent consumer. | Retries and DLQ ([§4.2](04-event-catalog.md#42-pipeline)); then reconciliation checks C1, C2 republish the event. |
