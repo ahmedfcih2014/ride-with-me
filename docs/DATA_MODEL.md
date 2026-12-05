@@ -9,8 +9,8 @@ Each entity is read and written only by its owning backend module; other modules
 | Identity | Users, Admin, OTPs, OTP rate counters, password reset tokens (Redis) |
 | Profile | PassengerProfile, DriverProfile |
 | Driver | Redis: `drivers:geo` (live locations), `drivers:lastseen`, `drivers:busy` ([ARCHITECTURE.md §2.3](ARCHITECTURE.md#23-driver-online-location-updates-offline)) |
-| Ride | Ride, RideOffer, RideStatusAudit |
-| Invoice / Payment | Invoice, PaymentTransaction |
+| Ride | Ride, RideOffer, RideStatusAudit, OutboxEvent |
+| Invoice / Payment | Invoice, PaymentTransaction, processed_event |
 | Promotion (shared) | Promotion |
 | Lookup (shared) | ProfileLevel, ProfileType, Country, CarType, CarMake, RideType (+ Redis cache) |
 
@@ -90,6 +90,7 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - rideType RideType
 - rideTypeSnapshot Json
 - passenger PassengerProfile
+- passengerUserId String, the passenger's `Users` ID taken from the access token at request time; carried in ride events and stored as `Invoice.userId`
 - driver DriverProfile
 - pickupPoint Point
 - dropoffPoint Point
@@ -124,6 +125,16 @@ General for now (any passenger can use any code); expected to evolve (validity d
 
 Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellation reason is stored.
 
+## OutboxEvent
+Transactional outbox of the Ride module ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)). Inserted in the same Mongo transaction as the ride status change that raises the event.
+- id String (ULID), the `eventId`; idempotency key for consumers
+- type String, e.g. `ride.started`, `ride.completed`, `ride.cancelled`
+- version Number, payload schema version
+- aggregateId String, the ride ID
+- payload Json, see the event catalog
+- occurredAt Date
+- publishedAt Date, nullable; set by the relay after it is added to the `ride-events` stream. Partial index on `id` where `publishedAt` is null; TTL index on `publishedAt` (7 days).
+
 ## Admin
 - id ObjectID
 - name String
@@ -154,3 +165,11 @@ Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellatio
 - userId String
 - gatewayReference String
 - status ENUM [Pending, Paid, Rejected, Refunded]
+
+## processed_event
+Inbox of event consumers ([ARCHITECTURE.md §3.5](ARCHITECTURE.md#35-consumer-rules-invoice)). Inserted in the same MySQL transaction as the event's effect, so a redelivered event is applied only once.
+- eventId String (ULID), from the event envelope
+- consumer String, e.g. `invoice`
+- eventType String
+- processedAt Datetime
+- Primary key (`eventId`, `consumer`). Rows older than 30 days may be purged.

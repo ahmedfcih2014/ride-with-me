@@ -8,8 +8,8 @@ Served by the shared **Realtime** sub-module; other modules push through it (see
 5. On ride cancelled, notify the other party
 6. On online payment needed/succeeded/failed, notify the payer (payment link + result)
 
-# Events (PUB/SUB)
-All published by **Ride**, consumed by **Invoice**.
+# Events (outbox + Redis Streams)
+All published by **Ride**, consumed by **Invoice**, delivered at least once and handled idempotently. Catalog: [ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees).
 
 1. On ride started -> draft invoice
 2. On ride completed -> finalize invoice, start payment if ride paid online

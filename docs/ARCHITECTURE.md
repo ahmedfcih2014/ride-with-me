@@ -2,9 +2,9 @@
 
 | Item | Value |
 |---|---|
-| Version | 0.3 (Draft) |
+| Version | 0.4 (Draft) |
 | Related | [SRS.md](SRS.md), [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md) |
-| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). Other views (containers, event catalog, deployment) will be added in later sections. |
+| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. Other views (containers, deployment) will be added in later sections. |
 
 ---
 
@@ -63,7 +63,7 @@ flowchart LR
     INV -- "push payment status" --> RT
 ```
 
-Solid arrow = exported service call. Dotted arrow = event (transport is decided in the event catalog, Report 2 A4). Every controller uses the **Auth** guards; those arrows are left out to keep the diagram readable.
+Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream, see §3). Every controller uses the **Auth** guards; those arrows are left out to keep the diagram readable.
 
 ### 1.2 Module Ownership
 
@@ -72,8 +72,8 @@ Solid arrow = exported service call. Dotted arrow = event (transport is decided 
 | **Identity** | `Users`, `Admin` (Mongo); OTPs, OTP rate counters, reset tokens (Redis) | All principals and credentials. Register, login, block check at login (FR-IDN-1…5, 7). Forget-password: request OTP, verify OTP, reset password (FR-IDN-6, flow §2.6). Sends the OTP through **Gateways**. Admin login (FR-IDN-8). Exports `isActive(userId)` for Ride, admin-account methods and user `block/unblock` for Admin. |
 | **Profile** | `PassengerProfile`, `DriverProfile` (Mongo) | View/update own profile (FR-PRF-1…4). Creates the profile with the default level when Identity registers a user (FR-IDN-7). Exports `setAvailability(driverId, bool)` for Driver and `setLevel(...)` for Admin (FR-ADM-8). |
 | **Driver** | Redis: GEO index of live locations, last-seen set, busy set | Location updates (FR-DRV-1), go online/offline (FR-DRV-2, 3), flow §2.3. Exports to Ride: `findNearbyDrivers` (online, recently seen, not busy), `reserve(driverId)` and `release(driverId)`, each an atomic Redis script. Consumes no events. |
-| **Ride** | `Ride`, `RideOffer`, `RideStatusAudit` (Mongo) | Request, offers, accept, status transitions, cancel, rate (FR-RID-*, FR-DRV-4…7), flows §2.1, §2.2, §2.4, §2.5. Writes a `RideStatusAudit` on every status change (FR-RID-14). Reserves the driver on accept and releases them when the ride completes or is cancelled. Publishes ride events for Invoice. |
-| **Invoice / Payment** | `Invoice`, `PaymentTransaction` (MySQL) | Draft / finalize / cancellation invoices from ride events (FR-INV-1…4, 10). Online payment, payment webhook, passenger pay (FR-INV-5…8). Driver settlement of cancellation invoices, with endpoints restricted to drivers (FR-INV-11, 12). Exports `hasUnpaidInvoices(userId)` for Ride (FR-RID-2). |
+| **Ride** | `Ride`, `RideOffer`, `RideStatusAudit`, `OutboxEvent` (Mongo); relay lock (Redis); producer of the `ride-events` stream | Request, offers, accept, status transitions, cancel, rate (FR-RID-*, FR-DRV-4…7), flows §2.1, §2.2, §2.4, §2.5. Writes a `RideStatusAudit` on every status change (FR-RID-14). Reserves the driver on accept and releases them when the ride completes or is cancelled. Publishes ride events for Invoice through its outbox and relay (§3). |
+| **Invoice / Payment** | `Invoice`, `PaymentTransaction`, `processed_event` (MySQL); consumer group `invoice` and `ride-events.dlq` (Redis) | Draft / finalize / cancellation invoices from ride events (FR-INV-1…4, 10). Online payment, payment webhook, passenger pay (FR-INV-5…8). Driver settlement of cancellation invoices, with endpoints restricted to drivers (FR-INV-11, 12). Exports `hasUnpaidInvoices(userId)` for Ride (FR-RID-2). |
 | **Admin** | None (orchestration only) | All admin-facing endpoints and their RBAC (FR-ADM-7). Admin accounts and roles through Identity (FR-ADM-6); lookups and promotions CRUD through the shared sub-modules (FR-ADM-1, 2, 9); users, rides and reports through methods exported by Identity, Profile, Ride and Invoice (FR-ADM-3…5, 8). Exports nothing. |
 | **Auth** (shared sub-module) | None (signing keys from config) | Signs and verifies access tokens; `AuthGuard` (valid token) and `RolesGuard` (admin roles, profile type) used by every controller (NFR-4, FR-ADM-7). The token carries `userId`, `profileType`, `profileId` (or `adminId`, `role`). It reads no module data. Token lifetime, refresh and revocation of blocked users' tokens are Report 2 A9. |
 | **Promotion** (shared sub-module) | `Promotion` (Mongo) | CRUD service used by Admin (FR-ADM-9). Lookup by code used by Ride at request time to validate the code and build `promotionSnapshot` (FR-RID-1, DR-1h). No controllers of its own. |
@@ -116,7 +116,7 @@ Driver availability (reserve / release) uses **synchronous** calls, not events: 
 
 Ride never calls Invoice to create or change invoices; it only publishes events. Its only synchronous call into Invoice is the read-only `hasUnpaidInvoices` check.
 
-Channel names, payloads, idempotency keys and delivery guarantees belong to the event catalog (Report 2 A4).
+Channel names, payloads, idempotency keys and delivery guarantees are in the event catalog (§3).
 
 ### 1.4 Dependency Rules
 
@@ -136,7 +136,7 @@ Sequence diagrams for the main flows (Report 2 A3). Participants are the backend
 
 Conventions used in every flow:
 - **Status change** = a conditional update on the expected current status (`update Ride where _id = :id and status = <from>`) plus a `RideStatusAudit` insert. If no document matched, the transition is rejected with 409. This is how a status change racing a cancel, or two accepts, is resolved: the first write wins.
-- **Event bus** stands for the transport chosen in the event catalog (A4). Consumers are idempotent (NFR-9): Invoice uses the unique key `(rideId, type)`.
+- **Event bus** = Ride writes the event to its outbox **in the same Mongo transaction** as the status change and audit; a relay publishes it to the Redis Stream `ride-events`; Invoice consumes it in group `invoice` (§3). Delivery is at-least-once; consumers are idempotent (NFR-9) by `eventId` and by the unique key `(rideId, type)`.
 - **SSE events** used below: `ride.requested`, `ride.offer`, `ride.no_drivers`, `ride.assigned`, `ride.closed`, `ride.driver_arrived`, `ride.started`, `ride.completed`, `ride.cancelled`, `payment.required`, `payment.succeeded`, `payment.failed`.
 - Endpoint paths are working names; the contracts are defined in the OpenAPI spec (A14).
 
@@ -312,29 +312,32 @@ sequenceDiagram
     RID->>RID: status WaitingDriver to DriverArrived + audit
     RID->>RT: pushToUser(passenger, ride.driver_arrived)
     D->>RID: POST /rides/:id/start
-    RID->>RID: status DriverArrived to Ongoing + audit, set extraWaitingMinute
+    RID->>RID: status DriverArrived to Ongoing + audit + outbox ride.started, set extraWaitingMinute (one Mongo transaction)
     RID->>RT: pushToUser(passenger, ride.started)
-    RID->>BUS: ride.started (pricing inputs)
+    RID-->>BUS: relay publishes ride.started (pricing inputs)
     BUS->>INV: ride.started
-    INV->>DB: insert Draft Ride invoice (unique rideId + type)
+    INV->>DB: insert Draft Ride invoice (unique rideId + type) + processed_event
+    INV->>BUS: XACK
     D->>RID: POST /rides/:id/dropoff
     RID->>RID: status Ongoing to Arrived + audit
     D->>RID: POST /rides/:id/complete
-    RID->>RID: status Arrived to Completed, active = false + audit
+    RID->>RID: status Arrived to Completed, active = false + audit + outbox ride.completed (one Mongo transaction)
     RID->>DRV: release(driverId)
     RID->>RT: pushToUser(passenger, ride.completed)
-    RID->>BUS: ride.completed (pricing inputs)
+    RID-->>BUS: relay publishes ride.completed (pricing inputs)
     BUS->>INV: ride.completed
     alt cash
-        INV->>DB: compute totals, invoice Paid (one transaction)
+        INV->>DB: compute totals, invoice Paid + processed_event (one transaction)
+        INV->>BUS: XACK
     else online
-        INV->>DB: compute totals, invoice Pending, insert PaymentTransaction Pending
+        INV->>DB: compute totals, invoice Pending, insert PaymentTransaction Pending + processed_event (one transaction)
         INV->>PG: createSession(transactionId, amount)
         PG->>PSP: create checkout session
         PSP-->>PG: gatewayReference, paymentUrl
         INV->>DB: save gatewayReference
         INV->>RT: pushToUser(passenger, payment.required with paymentUrl)
         RT-->>P: SSE payment.required
+        INV->>BUS: XACK
         P->>PSP: pays on the provider page
         PSP->>INV: POST /payments/webhook
         INV->>PG: verifyWebhook(signature)
@@ -353,6 +356,7 @@ sequenceDiagram
 ```
 
 - **Waiting minutes (FR-RID-8)** are computed once, at start, from audit timestamps: `extraWaitingMinute = max(0, ceil(minutes(DriverArrived to Ongoing)) − waitingMinutesIncluded)`. No live timer is needed.
+- **Event handling** (idempotency, retries, the payment-session step after a crash) follows §3.5.
 - **Pricing inputs in both events:** `ride.started` and `ride.completed` both carry `rideId`, the passenger `userId`, `paymentMethod`, `acceptedPrice`, `extraWaitingMinute`, `extraWaitingMinutePrice` and `promotionSnapshot`. If `ride.started` is lost or arrives late, `ride.completed` creates the invoice instead (an upsert on `(rideId, type)`), so a ride never gets two invoices and never ends up without one.
 - The external gateway call happens **outside** any MySQL transaction: the transaction row is committed as Pending first, then the session is created.
 - **A payment that never arrives:** the invoice stays Pending, so the passenger cannot request another ride (FR-RID-2) until they pay it through flow §2.5b. Timeouts for Pending transactions with no webhook are A10.
@@ -375,7 +379,7 @@ sequenceDiagram
     participant DB as MySQL (Invoice)
 
     U->>RID: POST /rides/:id/cancel
-    RID->>RID: update where status in allowed set and caller is on the ride, set Cancelled, active = false + audit (actor)
+    RID->>RID: update where status in allowed set and caller is on the ride, set Cancelled, active = false + audit (actor) + outbox ride.cancelled (one Mongo transaction)
     break no match (already Ongoing, Cancelled, or not the caller's ride)
         RID-->>U: 409
     end
@@ -385,12 +389,14 @@ sequenceDiagram
     else still Pending
         RID->>RT: pushToUser(drivers who offered, ride.closed)
     end
-    RID->>BUS: ride.cancelled (rideId, cancelling userId and role, driverAssigned, fee)
+    RID-->>BUS: relay publishes ride.cancelled (rideId, cancelling userId and role, driverAssigned, fee)
     RID-->>U: 200
     BUS->>INV: ride.cancelled
     opt driverAssigned
         INV->>DB: insert Cancellation invoice, Pending, online (unique rideId + type)
     end
+    INV->>DB: processed_event (same MySQL transaction)
+    INV->>BUS: XACK
 ```
 
 Allowed set: a passenger may cancel from `Created`, `Pending`, `WaitingDriver` or `DriverArrived`; a driver only from `WaitingDriver` or `DriverArrived`, and only their own ride. The fee comes from the ride type snapshot (`cancellationPassengerFees` or `cancellationDriverFees`).
@@ -479,3 +485,164 @@ sequenceDiagram
 - The code is 6 digits and stored hashed. With at most 5 attempts per code and 3 codes per hour, guessing is not practical.
 - The short-lived, single-use **reset token** proves the OTP was verified before the reset.
 - Logging the code is for v1 only and must be off in production (A15).
+
+---
+
+## 3. Event Catalog and Delivery Guarantees
+
+Domain events between backend modules (Report 2 A4). SSE pushes to clients are **not** domain events; they are covered in §2 and by SSE scaling (A6).
+
+### 3.1 Decision: Transactional Outbox + Redis Streams
+
+| Option | Verdict | Why |
+|---|---|---|
+| Redis pub/sub | Rejected | Fire-and-forget: a message is lost if no subscriber is connected at that moment or the subscriber crashes while handling it. A lost `ride.completed` or `ride.cancelled` means a missing invoice (breaks NFR-9 and the money path). |
+| Publish to Redis Streams right after the Mongo commit | Rejected | A crash between the Mongo commit and `XADD` loses the event with no trace. |
+| Invoice reads Ride's Mongo change stream directly | Rejected | Invoice would read a collection it does not own (§1 rule) and depend on Ride's internal document shape. |
+| Kafka / RabbitMQ | Rejected for v1 | New infrastructure to run, for one producer and one consumer. Can replace the stream later behind the same publisher/consumer interfaces. |
+| In-process NestJS `EventEmitter` | Rejected | Not durable; lost on crash; does not cross instances. |
+| **Outbox in Mongo + relay + Redis Stream with consumer groups** | **Chosen** | The event is written in the **same Mongo transaction** as the status change, so it exists if and only if the change happened. The stream keeps entries until acknowledged, supports retries, and Redis is already in the stack. |
+
+**Guarantee:** delivery is **at-least-once** end to end; effects are **exactly-once** because every consumer is idempotent (NFR-9). There is **no ordering guarantee** between events of the same ride; handlers are written so that any order gives the same result (§3.5).
+
+### 3.2 Pipeline
+
+```mermaid
+flowchart LR
+    subgraph RideMod["Ride module"]
+        CMD["Status change<br/>(conditional update)"]
+        subgraph MTX["one Mongo transaction"]
+            RIDE[(Ride)]
+            AUD[(RideStatusAudit)]
+            OBX[(OutboxEvent)]
+        end
+        REL["Outbox relay<br/>(single active instance)"]
+    end
+    STR[["Redis Stream<br/>ride-events"]]
+    DLQ[["Redis Stream<br/>ride-events.dlq"]]
+    subgraph InvMod["Invoice module"]
+        CON["Consumer group invoice<br/>(one consumer per instance)"]
+        subgraph STX["one MySQL transaction"]
+            PE[(processed_event)]
+            INVT[(Invoice / PaymentTransaction)]
+        end
+    end
+
+    CMD --> RIDE & AUD & OBX
+    REL -- "poll unpublished, XADD, mark published" --> STR
+    OBX -.-> REL
+    STR -- "XREADGROUP" --> CON
+    CON --> PE & INVT
+    CON -- "XACK after commit" --> STR
+    CON -- "after max deliveries or invalid payload" --> DLQ
+```
+
+1. **Write.** Ride performs the status change, the `RideStatusAudit` insert and the `OutboxEvent` insert in one Mongo transaction (replica set, already required by §2.2). SSE pushes and `release(driverId)` happen only after the commit.
+2. **Relay.** A background worker inside Ride reads `OutboxEvent` documents with `publishedAt = null` in `_id` order (batch of 100, every 200 ms), `XADD`s each one to `ride-events`, then sets `publishedAt`. Only one relay runs at a time across instances: it holds the Redis lock `outbox:relay:lock` (`SET NX PX 10000`, renewed every 3 s); another instance takes over if the lock expires. A crash between `XADD` and setting `publishedAt` publishes the event twice; consumers drop the duplicate by `eventId`.
+3. **Consume.** Each backend instance runs one consumer in the group `invoice` (consumer name `invoice-<host>-<pid>`), reading with `XREADGROUP ... BLOCK 5000 COUNT 10`. The handler runs the event's effects with an inbox insert in one MySQL transaction (§3.4), then `XACK`s. Nothing is acknowledged before the commit.
+4. **Retry.** A failed handler does not `XACK`, so the entry stays in the group's pending list. Every 15 s each consumer runs `XAUTOCLAIM` for entries idle for more than 30 s and retries them. Once an entry has been delivered **10 times** (about 5 minutes), it is copied to `ride-events.dlq` with the last error, acknowledged on the main stream, logged at error level and counted in a metric (A15). A payload that fails schema validation goes to the DLQ at once, without retries.
+5. **Replay.** An operator command re-adds DLQ entries to `ride-events` unchanged (same `eventId`), which is safe because handlers are idempotent.
+
+Expected latency from commit to handler is under 500 ms, which keeps the `payment.required` SSE within NFR-2.
+
+### 3.3 Channels and Envelope
+
+| Name | Kind | Owner | Notes |
+|---|---|---|---|
+| `ride-events` | Redis Stream | Ride (producer) | All Ride domain events. Trimmed on `XADD` with `MINID ~` 7 days. |
+| `ride-events.dlq` | Redis Stream | Invoice (consumer) | Dead letters with `error`, `deliveries`, `failedAt` fields. Not trimmed automatically. |
+| `invoice` | Consumer group on `ride-events` | Invoice | Created with `XGROUP CREATE ride-events invoice $ MKSTREAM` at startup (ignore "already exists"). |
+| `outbox:relay:lock` | Redis key | Ride | Relay leader lock. |
+
+A future consumer (e.g. notifications, analytics) gets its own consumer group on the same stream and its own `consumer` value in its inbox; it does not affect Invoice.
+
+Every event uses the same envelope. Stream entry fields are flat strings: `eventId`, `type`, `version`, `occurredAt`, `aggregateId`, `payload` (JSON string).
+
+```json
+{
+  "eventId": "01JEXAMPLE7Q3Z8M2K4V6N9P0R",
+  "type": "ride.completed",
+  "version": 1,
+  "occurredAt": "2026-12-05T10:15:30.123Z",
+  "aggregateId": "6751a9c2e4b0f1a2b3c4d5e6",
+  "payload": { }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `eventId` | ULID created by Ride when it writes the outbox document; also the outbox `_id`. **Idempotency key** for every consumer. |
+| `type` | Event name from §3.4. |
+| `version` | Payload schema version. Adding an optional field keeps the version; removing or changing a field creates a new version, and consumers accept both until all producers are upgraded. |
+| `occurredAt` | Time of the status change (same as the `RideStatusAudit.createdAt`). |
+| `aggregateId` | `rideId`. Also used as the **correlation ID** in logs and traces (A15). |
+
+Payload conventions: IDs are strings; **user IDs are `Users` IDs** (not profile IDs), the same ID the access token carries and `Invoice.userId` stores; money is a JSON number in the system currency (A4 assumption) with at most 2 decimals; times are ISO-8601 UTC.
+
+### 3.4 Events
+
+All events are produced by **Ride** and consumed by **Invoice** (group `invoice`).
+
+#### `ride.started` (v1)
+Raised by the transition `DriverArrived → Ongoing` (FR-DRV-6). Effect: create the Draft Ride invoice (FR-INV-1).
+
+```json
+{
+  "rideId": "6751a9c2e4b0f1a2b3c4d5e6",
+  "passengerUserId": "6751a0b1e4b0f1a2b3c4d001",
+  "paymentMethod": "online",
+  "acceptedPrice": 42.5,
+  "extraWaitingMinute": 3,
+  "extraWaitingMinutePrice": 0.5,
+  "promotionSnapshot": { "code": "WELCOME10", "discountPercentage": 10, "cappedDiscount": 5 },
+  "startedAt": "2026-12-05T09:50:12.000Z"
+}
+```
+`promotionSnapshot` is `null` when the ride has no promotion.
+
+#### `ride.completed` (v1)
+Raised by the transition `Arrived → Completed` (FR-DRV-6). Effect: finalize the Ride invoice; cash → Paid, online → Pending + payment session (FR-INV-2…4).
+
+Payload: the same fields as `ride.started`, plus `completedAt`. It repeats all pricing inputs on purpose, so the invoice can be built from this event alone if `ride.started` is late or lost.
+
+#### `ride.cancelled` (v1)
+Raised by any transition to `Cancelled` (FR-RID-9, FR-DRV-7). Effect: if a driver was assigned, create the Cancellation invoice for the cancelling user (FR-INV-10); otherwise nothing.
+
+```json
+{
+  "rideId": "6751a9c2e4b0f1a2b3c4d5e6",
+  "cancelledBy": { "userId": "6751a0b1e4b0f1a2b3c4d001", "role": "passenger" },
+  "fromStatus": "WaitingDriver",
+  "driverAssigned": true,
+  "fee": 3,
+  "cancelledAt": "2026-12-05T09:41:02.000Z"
+}
+```
+`role` is `passenger` or `driver`. `fee` is `cancellationPassengerFees` or `cancellationDriverFees` from `rideTypeSnapshot`, chosen by `role`; it is `0` when `driverAssigned` is false.
+
+### 3.5 Consumer Rules (Invoice)
+
+Every handler runs as: **(1)** one MySQL transaction that inserts `processed_event (eventId, consumer = 'invoice')` and applies the effect; **(2)** any external follow-up step; **(3)** `XACK`. If the `processed_event` insert hits the primary key, step 1 is skipped (duplicate delivery) but step 2 still runs, so a crash after the commit is completed on redelivery. The unique key `(rideId, type)` on Invoice is a second guard that holds even if an event is republished with a new `eventId` (e.g. a manual fix).
+
+| Event | Step 1 (MySQL transaction) | Step 2 (after commit) |
+|---|---|---|
+| `ride.started` | `INSERT IGNORE` the Ride invoice, status Draft, from the payload. If `(rideId, Ride)` already exists in any status (the `ride.completed` was handled first), this is a no-op. | None. |
+| `ride.completed` | `INSERT IGNORE` a Draft `(rideId, Ride)` invoice (covers a late or lost `ride.started`), then `SELECT ... FOR UPDATE` it. Draft → compute totals (FR-INV-2); cash → Paid; online → Pending and insert a Pending `PaymentTransaction` linked to it. Already Pending or Paid → do nothing. | Online only: if the invoice's Pending transaction has no `gatewayReference`, call `createSession` with the transaction ID as the gateway's idempotency key, save the reference, push `payment.required` (SSE). Already has a reference → do nothing. |
+| `ride.cancelled` | `driverAssigned = false` → only the inbox insert. Otherwise insert a Cancellation invoice (Pending, online, no discount, `userId = cancelledBy.userId`, amount = `fee`). If `(rideId, Cancellation)` exists, do nothing. | None. |
+
+Order independence for one ride:
+- `ride.started` and `ride.completed` may arrive in either order or with one of them missing; both orders end in one finalized Ride invoice.
+- `ride.cancelled` never meets `ride.started` / `ride.completed` for the same ride, because the state machine allows cancelling only before `Ongoing` (§3.4.1 in the SRS, enforced by the conditional update in §2.5a).
+- A duplicate of any event is a no-op by `eventId`, and by `(rideId, type)` if the `eventId` differs.
+
+### 3.6 Storage and Operations
+
+| Item | Rule |
+|---|---|
+| `OutboxEvent` (Mongo, Ride) | Fields in [DATA_MODEL.md](DATA_MODEL.md#outboxevent). Partial index on `_id` where `publishedAt = null` for the relay query. TTL index on `publishedAt` (7 days); unpublished documents have no `publishedAt` and are never deleted by it. |
+| `processed_event` (MySQL, Invoice) | Primary key `(eventId, consumer)`. Rows older than 30 days may be purged; by then the stream no longer holds the event. |
+| Redis persistence | AOF on, `appendfsync everysec`. At most about 1 s of stream writes can be lost if Redis crashes; such events are already marked published in the outbox, so the reconciliation job (A5) is the safety net. |
+| Redis eviction | `maxmemory-policy volatile-lru`, and every cache key has a TTL. Streams, the relay lock and driver sets have no TTL, so memory pressure evicts only cache entries, never events. |
+| Monitoring (A15) | Outbox backlog (count with `publishedAt = null`, oldest age), stream pending count per group, DLQ length (alert when > 0), handler errors by `type`. |
+
+Still out of A4 and left to their own items: the reconciliation job that cross-checks rides and invoices (A5), payment timeouts and other timers (A10), and the full ADR write-ups for these decisions (A8).

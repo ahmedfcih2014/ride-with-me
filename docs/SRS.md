@@ -18,7 +18,7 @@ The system consists of:
 - **Passenger App** (React JS) — register, request rides, receive driver offers, track rides, pay invoices.
 - **Driver App** (React JS) — go online/offline, share location, receive ride requests, offer prices, run rides.
 - **Admin Portal** (React JS) — manage lookups, users, admins, view rides, and financial reporting.
-- **Backend** (NestJS) — REST APIs, Server-Sent Events (SSE) for real-time updates, and Redis pub/sub for internal events.
+- **Backend** (NestJS) — REST APIs, Server-Sent Events (SSE) for real-time updates, and Redis Streams (fed by a transactional outbox) for internal events.
 
 Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (validity dates, usage limits, targeting), multi-currency, driver payouts, a real SMS provider.
 
@@ -26,7 +26,8 @@ Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (val
 | Term | Meaning |
 |---|---|
 | SSE | Server-Sent Events: one-way server → client push over HTTP |
-| Pub/Sub | Publish/subscribe messaging via Redis between backend modules |
+| Domain event | A message one backend module publishes for others, delivered at least once through a Redis Stream ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)) |
+| Outbox | A Mongo collection where an event is written in the same transaction as the change that raises it, then relayed to the stream |
 | Lookup | Reference data managed by admins (Country, CarType, CarMake, RideType, ProfileType, ProfileLevel) |
 | Active ride | A ride whose status is not `Completed`, `Cancelled`, or `Rated` |
 | Nearest driver | An online, non-busy driver within 3 miles of the pickup point |
@@ -40,14 +41,14 @@ Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (val
 ```
  Passenger App ─┐                         ┌── MongoDB  (documents: users, profiles, rides, lookups)
  Driver App    ─┼── REST + SSE ── NestJS ─┼── MySQL    (tables: invoices, payment transactions)
- Admin Portal  ─┘                         ├── Redis    (cache + pub/sub + driver GEO)
+ Admin Portal  ─┘                         ├── Redis    (cache + event stream + driver GEO)
                                           ├── Google Maps (geo, distance, maps)
                                           ├── Payment Gateway (online payments)
                                           └── SMS Gateway (OTP; fake/log-only in v1)
 ```
 - **MongoDB** stores schemaless/document entities.
 - **MySQL** stores financial entities that require ACID guarantees.
-- **Redis** provides read-through caching for lookups and the pub/sub event bus.
+- **Redis** provides read-through caching for lookups and the event stream between modules.
 
 ### 2.2 User Classes
 | Actor | Description |
@@ -183,11 +184,11 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | SSE | No driver found in range | Passenger is notified; the ride stays Pending |
 | SSE | Offer accepted / ride cancelled | Assigned driver notified; other offering drivers told the ride is closed; the other party told of a cancellation |
 | SSE | Online payment needed / succeeded / failed | Passenger (or settling driver) receives the payment link and the result |
-| Pub/Sub | Ride started | Invoice module creates Draft invoice |
-| Pub/Sub | Ride completed | Invoice finalized; online payment started if paid online |
-| Pub/Sub | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user |
+| Event `ride.started` | Ride started | Invoice module creates Draft invoice |
+| Event `ride.completed` | Ride completed | Invoice finalized; online payment started if paid online |
+| Event `ride.cancelled` | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user |
 
-All pub/sub events are published by the Ride module and consumed by the Invoice module. Ride affects invoices only through these events. Driver busy / free is set by synchronous calls from Ride, not by events. Module interfaces are in [ARCHITECTURE.md §1.3](ARCHITECTURE.md#13-cross-module-interfaces) and the flows in [ARCHITECTURE.md §2](ARCHITECTURE.md#2-main-flows).
+All events are published by the Ride module and consumed by the Invoice module, delivered at least once (NFR-14). Channels, payloads and idempotency keys are in the [event catalog](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees). Ride affects invoices only through these events. Driver busy / free is set by synchronous calls from Ride, not by events. Module interfaces are in [ARCHITECTURE.md §1.3](ARCHITECTURE.md#13-cross-module-interfaces) and the flows in [ARCHITECTURE.md §2](ARCHITECTURE.md#2-main-flows).
 
 ---
 
@@ -196,9 +197,9 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 
 | Store | Entities |
 |---|---|
-| MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin |
-| MySQL | Invoice, PaymentTransaction |
-| Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, pub/sub channels, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
+| MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin, OutboxEvent |
+| MySQL | Invoice, PaymentTransaction, processed_event |
+| Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, the `ride-events` stream and its dead-letter stream, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
 
 Each entity has exactly one owning backend module; see [DATA_MODEL.md](DATA_MODEL.md#ownership) and [ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership).
 
@@ -237,7 +238,7 @@ Rules:
 ### 5.3 Communication Interfaces
 - REST over HTTPS (JSON).
 - SSE over HTTPS for server → client push.
-- Redis pub/sub for internal backend events.
+- Redis Streams (consumer groups) for internal backend events, fed by a transactional outbox.
 
 ---
 
@@ -258,6 +259,7 @@ Rules:
 | NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Auth (token guards), Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules). |
 | NFR-12 | Usability | Apps shall be responsive and usable on mobile browsers. |
 | NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and payment status changes shall be timestamped. |
+| NFR-14 | Reliability | Domain events shall be delivered at least once: written in the same database transaction as the change that raises them (outbox), kept in the stream until the consumer acknowledges them after committing its effects, retried on failure, and moved to a dead-letter stream after repeated failures ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)). |
 
 ---
 
