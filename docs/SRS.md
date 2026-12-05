@@ -4,7 +4,7 @@
 | Item | Value |
 |---|---|
 | Version | 1.0 (Draft) |
-| Source documents | [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md), [ARCHITECTURE.md](ARCHITECTURE.md) |
+| Source documents | [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md), [Architecture](architecture/README.md) |
 
 ---
 
@@ -26,7 +26,7 @@ Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (val
 | Term | Meaning |
 |---|---|
 | SSE | Server-Sent Events: one-way server → client push over HTTP |
-| Domain event | A message one backend module publishes for others, delivered at least once through a Redis Stream ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)) |
+| Domain event | A message one backend module publishes for others, delivered at least once through a Redis Stream ([Architecture §4](architecture/04-event-catalog.md)) |
 | Outbox | A Mongo collection where an event is written in the same transaction as the change that raises it, then relayed to the stream |
 | Lookup | Reference data managed by admins (Country, CarType, CarMake, RideType, ProfileType, ProfileLevel) |
 | Active ride | A ride whose status is not `Completed`, `Cancelled`, or `Rated` |
@@ -46,7 +46,7 @@ Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (val
                                           ├── Payment Gateway (online payments)
                                           └── SMS Gateway (OTP; fake/log-only in v1)
 ```
-- **NestJS** is one modular-monolith application deployed in two roles: **api** (REST, SSE, payment webhook) and **worker** (event relay and consumer, background jobs). Containers and instance counts: [ARCHITECTURE.md §7](ARCHITECTURE.md#7-system-context-and-containers).
+- **NestJS** is one modular-monolith application deployed in two roles: **api** (REST, SSE, payment webhook) and **worker** (event relay and consumer, background jobs). Containers and instance counts: [Architecture §1](architecture/01-context-and-containers.md).
 - **MongoDB** stores schemaless/document entities.
 - **MySQL** stores financial entities that require ACID guarantees.
 - **Redis** provides read-through caching for lookups and the event stream between modules.
@@ -154,7 +154,7 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | FR-INV-2 | On ride completed, the invoice shall be finalized: `total` = `acceptedPrice` + (`extraWaitingMinute` × `extraWaitingMinutePrice`); `discount` = min(`total` × `discountPercentage` / 100, `cappedDiscount`) from the ride's `promotionSnapshot` (0 if none); `grandTotal = (total − discount) + vat`. | M |
 | FR-INV-3 | For **cash** rides, the invoice shall be marked **Paid** on ride completion. | M |
 | FR-INV-4 | For **online** rides, on completion the system shall publish an event that starts payment; invoice becomes **Pending** until a gateway result is received. Starting payment creates a gateway checkout session and pushes its payment link to the passenger (SSE). A Pending invoice blocks the passenger's next ride request (FR-RID-2) until paid. | M |
-| FR-INV-5 | A PaymentTransaction shall be recorded for each online payment attempt with gateway reference and status (Pending, Paid, Rejected, Expired, Refunding, Refunded). Every attempt stays linked to its invoice(s). Statuses and transitions: [ARCHITECTURE.md §6](ARCHITECTURE.md#6-invoice-and-payment-transaction-state-machines). | M |
+| FR-INV-5 | A PaymentTransaction shall be recorded for each online payment attempt with gateway reference and status (Pending, Paid, Rejected, Expired, Refunding, Refunded). Every attempt stays linked to its invoice(s). Statuses and transitions: [Architecture §7](architecture/07-payment-state-machines.md). | M |
 | FR-INV-6 | On successful payment, the invoice shall be marked **Paid** and linked to the transaction. | M |
 | FR-INV-7 | Passenger shall be able to list their invoices and view details. | M |
 | FR-INV-8 | Passenger shall be able to pay unpaid invoices online, **one at a time**. | M |
@@ -190,7 +190,7 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | Event `ride.completed` | Ride completed | Invoice finalized; online payment started if paid online |
 | Event `ride.cancelled` | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user |
 
-All events are published by the Ride module and consumed by the Invoice module, delivered at least once (NFR-14). Channels, payloads and idempotency keys are in the [event catalog](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees). Ride affects invoices only through these events. Driver busy / free is set by synchronous calls from Ride, not by events. Module interfaces are in [ARCHITECTURE.md §1.3](ARCHITECTURE.md#13-cross-module-interfaces) and the flows in [ARCHITECTURE.md §2](ARCHITECTURE.md#2-main-flows).
+All events are published by the Ride module and consumed by the Invoice module, delivered at least once (NFR-14). Channels, payloads and idempotency keys are in the [event catalog](architecture/04-event-catalog.md). Ride affects invoices only through these events. Driver busy / free is set by synchronous calls from Ride, not by events. Module interfaces are in [Architecture §2.3](architecture/02-backend-modules.md#23-cross-module-interfaces) and the flows in [Architecture §3](architecture/03-main-flows.md).
 
 ---
 
@@ -203,7 +203,7 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 | MySQL | Invoice, PaymentTransaction, invoice_payment_transaction, payment_status_audit, processed_event |
 | Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, the `ride-events` stream and its dead-letter stream, per-user SSE replay buffers, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
 
-Each entity has exactly one owning backend module; see [DATA_MODEL.md](DATA_MODEL.md#ownership) and [ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership).
+Each entity has exactly one owning backend module; see [DATA_MODEL.md](DATA_MODEL.md#ownership) and [Architecture §2.2](architecture/02-backend-modules.md#22-module-ownership).
 
 Rules:
 - DR-1. A ride keeps a `rideTypeSnapshot` so later price changes do not affect existing rides.
@@ -235,7 +235,7 @@ Rules:
 - **Google Maps**: geocoding, map rendering, distance (miles) between points.
 - **Payment Gateway**: create payment, receive callback/webhook with result; references stored in `gatewayReference`.
 - **SMS Gateway**: send OTP. v1 uses a fake implementation behind the same interface that writes the message to the log; a real provider can replace it later.
-- All three are reached only through adapters in the backend **Gateways** module ([ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership)).
+- All three are reached only through adapters in the backend **Gateways** module ([Architecture §2.2](architecture/02-backend-modules.md#22-module-ownership)).
 
 ### 5.3 Communication Interfaces
 - REST over HTTPS (JSON).
@@ -257,12 +257,12 @@ Rules:
 | NFR-7 | Security | No card data is stored; payments go through the gateway only. |
 | NFR-8 | Reliability | Financial operations (invoice, payment transaction) shall be ACID (MySQL). |
 | NFR-9 | Reliability | Event handlers shall be idempotent (e.g. a ride never gets two invoices). |
-| NFR-10 | Reliability | SSE clients shall reconnect automatically. Events missed during a short disconnect (up to 10 minutes) shall be replayed in order from the last received event ID (`Last-Event-ID`); otherwise the server tells the client to reload its current state via REST. SSE shall work across several backend instances without sticky sessions ([ARCHITECTURE.md §5](ARCHITECTURE.md#5-real-time-delivery-sse-at-scale)). |
-| NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Auth (token guards), Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules). |
+| NFR-10 | Reliability | SSE clients shall reconnect automatically. Events missed during a short disconnect (up to 10 minutes) shall be replayed in order from the last received event ID (`Last-Event-ID`); otherwise the server tells the client to reload its current state via REST. SSE shall work across several backend instances without sticky sessions ([Architecture §6](architecture/06-realtime-sse.md)). |
+| NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Auth (token guards), Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [Architecture §2](architecture/02-backend-modules.md). |
 | NFR-12 | Usability | Apps shall be responsive and usable on mobile browsers. |
 | NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and invoice / payment transaction status changes (via `payment_status_audit`) shall be timestamped. |
-| NFR-14 | Reliability | Domain events shall be delivered at least once: written in the same database transaction as the change that raises them (outbox), kept in the stream until the consumer acknowledges them after committing its effects, retried on failure, and moved to a dead-letter stream after repeated failures ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)). |
-| NFR-15 | Reliability | A scheduled reconciliation job shall check that rides (MongoDB), invoices (MySQL) and the driver busy set (Redis) agree: every completed ride has one finalized Ride invoice, every cancelled ride with a driver has one Cancellation invoice, and only drivers on an active ride are busy. Missing invoices and busy-set mismatches shall be repaired automatically (by republishing the ride event, or releasing / marking the driver); value mismatches and orphan invoices shall only be reported. Unresolved issues shall raise an alert ([ARCHITECTURE.md §4](ARCHITECTURE.md#4-cross-store-consistency)). |
+| NFR-14 | Reliability | Domain events shall be delivered at least once: written in the same database transaction as the change that raises them (outbox), kept in the stream until the consumer acknowledges them after committing its effects, retried on failure, and moved to a dead-letter stream after repeated failures ([Architecture §4](architecture/04-event-catalog.md)). |
+| NFR-15 | Reliability | A scheduled reconciliation job shall check that rides (MongoDB), invoices (MySQL) and the driver busy set (Redis) agree: every completed ride has one finalized Ride invoice, every cancelled ride with a driver has one Cancellation invoice, and only drivers on an active ride are busy. Missing invoices and busy-set mismatches shall be repaired automatically (by republishing the ride event, or releasing / marking the driver); value mismatches and orphan invoices shall only be reported. Unresolved issues shall raise an alert ([Architecture §5](architecture/05-cross-store-consistency.md)). |
 
 ---
 

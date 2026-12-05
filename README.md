@@ -8,6 +8,6 @@ Ride With Me is an evolvable ride-hailing ecosystem exploring scalable backend a
 1. [Tech Stack](./docs/TECH_STACK.md)
 2. [Data Model](./docs/DATA_MODEL.md)
 3. [Functionalities](./docs/FUNCTIONALITIES.md)
-4. [Architecture](./docs/ARCHITECTURE.md)
+4. [Architecture](./docs/architecture/README.md)
 5. [Review Report 1](./reviews/REPORT_1.md) (superseded by Report 2)
 6. [Review Report 2](./reviews/REPORT_2.md)

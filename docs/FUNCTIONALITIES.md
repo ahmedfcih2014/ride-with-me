@@ -1,5 +1,5 @@
 # SSE, server send updates to clients:
-Served by the shared **Realtime** sub-module; other modules push through it (see [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules)). Flows: [ARCHITECTURE.md §2](ARCHITECTURE.md#2-main-flows).
+Served by the shared **Realtime** sub-module; other modules push through it (see [Architecture §2](architecture/02-backend-modules.md)). Flows: [Architecture §3](architecture/03-main-flows.md).
 
 1. On passenger request a ride, send event to nearest drivers (or tell the passenger no driver is nearby)
 2. On driver offer a ride price, send offers to passenger
@@ -9,7 +9,7 @@ Served by the shared **Realtime** sub-module; other modules push through it (see
 6. On online payment needed/succeeded/failed/refunded, notify the payer (payment link + result)
 
 # Events (outbox + Redis Streams)
-All published by **Ride**, consumed by **Invoice**, delivered at least once and handled idempotently. Catalog: [ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees).
+All published by **Ride**, consumed by **Invoice**, delivered at least once and handled idempotently. Catalog: [Architecture §4](architecture/04-event-catalog.md).
 
 1. On ride started -> draft invoice
 2. On ride completed -> finalize invoice, start payment if ride paid online
@@ -63,7 +63,7 @@ Grouped by the backend module that serves them.
     - Driver: settle invoice(s) online: one, several or all unpaid in a single payment (unpaid invoices never block the driver)
     - Payment gateway webhook
 8. Realtime
-    - Subscribe to SSE (resume with `Last-Event-ID`; see [ARCHITECTURE.md §5](ARCHITECTURE.md#5-real-time-delivery-sse-at-scale))
+    - Subscribe to SSE (resume with `Last-Event-ID`; see [Architecture §6](architecture/06-realtime-sse.md))
 
 Hints [business rules/logic]:
 - Nearest driver (Driver module: Redis GEO + last-seen + busy set)

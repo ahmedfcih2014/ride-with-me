@@ -2,16 +2,16 @@ We'll use document based db + SQL DB.<br>
 When we need the schemaless paradigm will depends on documents, and when needs for ACID and its common concepts will depends on SQL
 
 # Ownership
-Each entity is read and written only by its owning backend module; other modules use that module's exported methods or events ([ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules)).
+Each entity is read and written only by its owning backend module; other modules use that module's exported methods or events ([Architecture §2](architecture/02-backend-modules.md)).
 
 | Module | Entities |
 |---|---|
 | Identity | Users, Admin, OTPs, OTP rate counters, password reset tokens (Redis) |
 | Profile | PassengerProfile, DriverProfile |
-| Driver | Redis: `drivers:geo` (live locations), `drivers:lastseen`, `drivers:busy` ([ARCHITECTURE.md §2.3](ARCHITECTURE.md#23-driver-online-location-updates-offline)) |
+| Driver | Redis: `drivers:geo` (live locations), `drivers:lastseen`, `drivers:busy` ([Architecture §3.3](architecture/03-main-flows.md#33-driver-online-location-updates-offline)) |
 | Ride | Ride, RideOffer, RideStatusAudit, OutboxEvent, ReconciliationIssue |
 | Invoice / Payment | Invoice, PaymentTransaction, invoice_payment_transaction, payment_status_audit, processed_event |
-| Realtime (shared) | Redis: `sse:buf:<userId>` per-user SSE replay buffers ([ARCHITECTURE.md §5.6](ARCHITECTURE.md#56-redis-keys-owned-by-realtime)) |
+| Realtime (shared) | Redis: `sse:buf:<userId>` per-user SSE replay buffers ([Architecture §6.6](architecture/06-realtime-sse.md#66-redis-keys-owned-by-realtime)) |
 | Promotion (shared) | Promotion |
 | Lookup (shared) | ProfileLevel, ProfileType, Country, CarType, CarMake, RideType (+ Redis cache) |
 
@@ -121,14 +121,14 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - fromStatus ENUM (Ride status), nullable for the first record (`Created`)
 - toStatus ENUM (Ride status)
 - actor ENUM [Passenger, Driver, System]
-- actorId String, nullable (null when actor is System); the actor's `Users` ID, so a `ride.cancelled` event can be rebuilt from it ([ARCHITECTURE.md §4.3](ARCHITECTURE.md#43-reconciliation-job))
+- actorId String, nullable (null when actor is System); the actor's `Users` ID, so a `ride.cancelled` event can be rebuilt from it ([Architecture §5.3](architecture/05-cross-store-consistency.md#53-reconciliation-job))
 - createdAt Date
 - Index (`toStatus`, `createdAt`), used to find closed rides for reconciliation
 
 Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellation reason is stored.
 
 ## OutboxEvent
-Transactional outbox of the Ride module ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)). Inserted in the same Mongo transaction as the ride status change that raises the event.
+Transactional outbox of the Ride module ([Architecture §4](architecture/04-event-catalog.md)). Inserted in the same Mongo transaction as the ride status change that raises the event.
 - id String (ULID), the `eventId`; idempotency key for consumers
 - type String, e.g. `ride.started`, `ride.completed`, `ride.cancelled`
 - version Number, payload schema version
@@ -138,7 +138,7 @@ Transactional outbox of the Ride module ([ARCHITECTURE.md §3](ARCHITECTURE.md#3
 - publishedAt Date, nullable; set by the relay after it is added to the `ride-events` stream. Partial index on `id` where `publishedAt` is null; TTL index on `publishedAt` (7 days).
 
 ## ReconciliationIssue
-One record per inconsistency found by the reconciliation job ([ARCHITECTURE.md §4](ARCHITECTURE.md#4-cross-store-consistency)).
+One record per inconsistency found by the reconciliation job ([Architecture §5](architecture/05-cross-store-consistency.md)).
 - id ObjectID
 - check ENUM [C1, C2, C3, C4, C5, C6]
 - subjectId String, the ride ID (C1–C4), invoice ID (C5) or driver profile ID (C6)
@@ -170,7 +170,7 @@ One record per inconsistency found by the reconciliation job ([ARCHITECTURE.md �
 - vat Number
 - discount Number, vat excluded, = min(`total` x `discountPercentage` / 100, `cappedDiscount`) from `Ride.promotionSnapshot`, 0 if none (always 0 for Cancellation)
 - grandTotal Number, = (total - discount) + vat
-- status ENUM [Draft, Pending, Paid]: Draft from ride started until completed (Ride invoices only); transitions in [ARCHITECTURE.md §6.2](ARCHITECTURE.md#62-invoice)
+- status ENUM [Draft, Pending, Paid]: Draft from ride started until completed (Ride invoices only); transitions in [Architecture §7.2](architecture/07-payment-state-machines.md#72-invoice)
 - paymentMethod ENUM [cash, online], copied from `Ride.paymentMethod`; always `online` for Cancellation invoices
 - paidTransactionId ULID, nullable; the transaction that paid it (null for cash and unpaid invoices). Every attempt is linked through `invoice_payment_transaction`.
 - createdAt Datetime
@@ -183,7 +183,7 @@ One record per inconsistency found by the reconciliation job ([ARCHITECTURE.md �
 - amount Number, sum of the `grandTotal` of the linked invoice(s)
 - userId String
 - gatewayReference String
-- status ENUM [Pending, Paid, Rejected, Expired, Refunding, Refunded]; transitions in [ARCHITECTURE.md §6.3](ARCHITECTURE.md#63-payment-transaction)
+- status ENUM [Pending, Paid, Rejected, Expired, Refunding, Refunded]; transitions in [Architecture §7.3](architecture/07-payment-state-machines.md#73-payment-transaction)
 - paymentUrl String, nullable; the gateway checkout link, returned again when the same attempt is resumed
 - sessionExpiresAt Datetime, nullable; created + 30 minutes
 - capturedAmount Number, nullable; amount the gateway reports as captured
@@ -210,7 +210,7 @@ One row per status change of an invoice or a transaction (NFR-13), written in th
 - createdAt Datetime
 
 ## processed_event
-Inbox of event consumers ([ARCHITECTURE.md §3.5](ARCHITECTURE.md#35-consumer-rules-invoice)). Inserted in the same MySQL transaction as the event's effect, so a redelivered event is applied only once.
+Inbox of event consumers ([Architecture §4.5](architecture/04-event-catalog.md#45-consumer-rules-invoice)). Inserted in the same MySQL transaction as the event's effect, so a redelivered event is applied only once.
 - eventId String (ULID), from the event envelope
 - consumer String, e.g. `invoice`
 - eventType String
