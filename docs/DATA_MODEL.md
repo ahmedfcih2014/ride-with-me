@@ -1,12 +1,23 @@
 We'll use document based db + SQL DB.<br>
 When we need the schemaless paradigm will depends on documents, and when needs for ACID and its common concepts will depends on SQL
 
+Each entity is read and written only by its owning backend module ([Architecture §2](ARCHITECTURE.md#2-backend-modules)). Outside the Account module, passengers and drivers are identified by their **profile ID**.
+
+| Module | Entities |
+|---|---|
+| Account | Users, PassengerProfile, DriverProfile, Admin; Redis: OTPs, reset tokens |
+| Ride | Ride, RideOffer, RideStatusAudit; Redis: `drivers:geo`, `drivers:lastseen` |
+| Invoice | Invoice, PaymentTransaction, invoice_payment_transaction |
+| Lookup | ProfileLevel, ProfileType, Country, CarType, CarMake, RideType (+ Redis cache) |
+| Promotion | Promotion |
+
 # Documents
 
 ## ProfileLevel
 - id ObjectID
 - name String
 - benefits Array[String]
+- isDefault Boolean, exactly one level is the default given on registration
 
 ## ProfileType
 - id ObjectID
@@ -30,25 +41,28 @@ When we need the schemaless paradigm will depends on documents, and when needs f
 - name String
 - mobile String
 - mobileCountry Country
-- password String
+- password String, bcrypt hash
 - profileType ProfileType
 - isActive Boolean
+- createdAt Date
 
 ## PassengerProfile
 - id ObjectID
 - user User
-- pictureUrl String
+- pictureUrl String, nullable
 - level ProfileLevel
 
 ## DriverProfile
 - id ObjectID
 - user User
-- pictureUrl String
+- pictureUrl String, nullable
 - level ProfileLevel
-- availableForRides Boolean
+- availableForRides Boolean, display only; who is searchable is decided in Redis ([Architecture §4](ARCHITECTURE.md#4-driver-availability-and-search-ride-module))
 - carMake CarMake
 - carManufacturerYear Number
 - carType CarType
+
+A driver's rating is not stored; it is computed on read as the average of `rateDriver` over their `Rated` rides.
 
 ## RideType
 - id ObjectID
@@ -56,7 +70,7 @@ When we need the schemaless paradigm will depends on documents, and when needs f
 - pictureUrl String
 - milePrice Number
 - waitingMinutesIncluded Number
-- extraWaitingMinutePrice Number, should calculated once the driver in pickup point + the `waitingMinutesIncluded` passed and the passenger didn't picked in.
+- extraWaitingMinutePrice Number, charged per minute the passenger is late after the driver arrived at pickup and `waitingMinutesIncluded` passed
 - cancellationPassengerFees Number, charged to the passenger as an unpaid Cancellation invoice
 - cancellationDriverFees Number, charged to the driver as an unpaid Cancellation invoice
 
@@ -77,18 +91,24 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - rideType RideType
 - rideTypeSnapshot Json
 - passenger PassengerProfile
-- driver DriverProfile
+- driver DriverProfile, **absent** (not null) until an offer is accepted, so the partial unique index below ignores unassigned rides
+- notifiedDrivers Array[DriverProfile], the drivers who received the request; only they may offer, and they get `ride.closed`
 - pickupPoint Point
 - dropoffPoint Point
-- distanceMile Number
-- extraWaitingMinute Number
-- acceptedPrice Number, the driver's offer accepted by the passenger (must be >= `milePrice` x `distanceMile`), used in the invoice
+- distanceMile Number, route distance from Google Maps at request time
+- extraWaitingMinute Number, nullable; set when the ride starts
+- acceptedPrice Number, nullable; the driver's offer accepted by the passenger (must be >= `milePrice` x `distanceMile`), used in the invoice
 - rateCar Number, nullable, 1..5 set by passenger after completion
 - rateDriver Number, nullable, 1..5 set by passenger after completion
 - paymentMethod ENUM [cash, online], chosen by the passenger at request time
 - promotion Promotion, nullable, optional code entered by the passenger at request time
 - promotionSnapshot Json, nullable, copy of the promotion at request time (like `rideTypeSnapshot`)
 - status ENUM [Created, Pending, WaitingDriver, DriverArrived, Ongoing, Arrived, Completed, Cancelled, Rated]
+- active Boolean, true from `Created` until `Completed` or `Cancelled`
+- cancelledBy ENUM [passenger, driver], nullable
+- createdAt Date
+- updatedAt Date
+- closedAt Date, nullable; set on `Completed` or `Cancelled`
 
 ## RideOffer
 - id ObjectID
@@ -97,7 +117,7 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - price Number, must be >= `milePrice` x `distanceMile` from `rideTypeSnapshot`
 - isAccepted Boolean
 - createdAt Date
-- expiresAt Date, nullable. Set to `createdAt` + 15 minutes; a MongoDB TTL index on it deletes offers not accepted in time. On accept it is unset, so the accepted offer lives forever.
+- expiresAt Date, nullable. Set to `createdAt` + 15 minutes; a MongoDB TTL index on it deletes offers not accepted in time. On accept it is unset, so the accepted offer lives forever. A new offer from the same driver on the same ride replaces the old one.
 
 ## RideStatusAudit
 - id ObjectID
@@ -105,7 +125,7 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - fromStatus ENUM (Ride status), nullable for the first record (`Created`)
 - toStatus ENUM (Ride status)
 - actor ENUM [Passenger, Driver, System]
-- actorId String, nullable (null when actor is System)
+- actorId String, nullable (null when actor is System); the actor's profile ID
 - createdAt Date
 
 Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellation reason is stored.
@@ -114,29 +134,68 @@ Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellatio
 - id ObjectID
 - name String
 - username String
-- password String
+- password String, bcrypt hash
 - role ENUM [Accountant, Content, Manager]
 
 ---
 
 # Tables
+Money columns are `DECIMAL(10,2)`; IDs are ULIDs stored as `CHAR(26)`; Mongo IDs are stored as strings.
 
 ## Invoice
 - id ULID
 - rideId String
-- userId String, the user who owes the invoice (passenger for Ride invoices, the cancelling passenger or driver for Cancellation invoices)
+- profileId String, the profile that owes the invoice (passenger for Ride invoices, the cancelling passenger or driver for Cancellation invoices)
 - type ENUM [Ride, Cancellation]
-- total Number, vat excluded
-- vat Number
+- total Number, vat excluded; Ride: `acceptedPrice` + `extraWaitingMinute` x `extraWaitingMinutePrice`; Cancellation: the fee
 - discount Number, vat excluded, = min(`total` x `discountPercentage` / 100, `cappedDiscount`) from `Ride.promotionSnapshot`, 0 if none (always 0 for Cancellation)
+- vatRate Number, the configured rate at the time the amounts were computed
+- vat Number, = round2((`total` - `discount`) x `vatRate`)
 - grandTotal Number, = (total - discount) + vat
-- status ENUM [Draft (Ride before arrived), Pending, Paid]
+- status ENUM [Draft, Pending, Paid]: Draft from ride started until completed (Ride invoices only); Paid is final
 - paymentMethod ENUM [cash, online], copied from `Ride.paymentMethod`; always `online` for Cancellation invoices
-- paymentTransaction PaymentTransaction, nullable at default. Several invoices may share one transaction when a driver settles them together.
+- createdAt Datetime
+- updatedAt Datetime
+- paidAt Datetime, nullable
 
 ## PaymentTransaction
-- id ULID
+One row per online payment attempt.
+- id ULID, also sent to the gateway as the client reference
+- profileId String, the payer
 - amount Number, sum of the `grandTotal` of the linked invoice(s)
-- userId String
-- gatewayReference String
 - status ENUM [Pending, Paid, Rejected, Refunded]
+- gatewayReference String, nullable until the checkout session is created
+- paymentUrl String, nullable; returned again when the same attempt is resumed
+- sessionExpiresAt Datetime, created + 30 minutes
+- capturedAmount Number, nullable
+- failureReason ENUM [rejected, expired, error, captured_not_applicable], nullable
+- createdAt Datetime
+- completedAt Datetime, nullable; when it left Pending
+- refundedAt Datetime, nullable
+
+## invoice_payment_transaction
+Links each attempt to the invoice(s) it covers (one for a passenger payment, one or many for a driver settlement). Kept for every attempt, so failed ones stay traceable.
+- invoiceId ULID
+- transactionId ULID
+
+---
+
+# Indexes & Constraints
+
+| Store | Entity | Index | Purpose |
+|---|---|---|---|
+| Mongo | Users | unique (`mobileCountry`, `mobile`) | FR-IDN-2 |
+| Mongo | Admin | unique (`username`) | FR-IDN-8 |
+| Mongo | PassengerProfile, DriverProfile | unique (`user`) | One profile per user |
+| Mongo | Promotion | unique (`code`) | FR-RID-1 |
+| Mongo | Ride | unique (`passenger`) where `active = true` | One active ride per passenger (FR-RID-2) |
+| Mongo | Ride | unique (`driver`) where `active = true` and `driver` exists | A driver is never on two active rides; also the "busy" filter in search |
+| Mongo | Ride | (`passenger`, `createdAt`), (`driver`, `createdAt`), (`status`, `createdAt`) | Ride history, admin filters |
+| Mongo | Ride | (`notifiedDrivers`, `status`) | Driver's open requests after reconnect |
+| Mongo | Ride | (`closedAt`) | Sweep job |
+| Mongo | RideOffer | unique (`ride`, `driver`); TTL on `expiresAt` | One offer per driver per ride; expiry |
+| Mongo | RideStatusAudit | (`ride`, `createdAt`) | Ride history, waiting minutes |
+| MySQL | Invoice | unique (`rideId`, `type`) | A ride never gets two invoices of a type (NFR-9) |
+| MySQL | Invoice | (`profileId`, `status`), (`createdAt`) | Unpaid check (FR-RID-2), reports (FR-ADM-5) |
+| MySQL | PaymentTransaction | (`profileId`, `createdAt`), (`status`, `createdAt`) | History, reports |
+| MySQL | invoice_payment_transaction | primary key (`invoiceId`, `transactionId`); index (`transactionId`) | Both directions of the link |
