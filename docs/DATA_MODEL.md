@@ -9,7 +9,7 @@ Each entity is read and written only by its owning backend module; other modules
 | Identity | Users, Admin, OTPs, OTP rate counters, password reset tokens (Redis) |
 | Profile | PassengerProfile, DriverProfile |
 | Driver | Redis: `drivers:geo` (live locations), `drivers:lastseen`, `drivers:busy` ([ARCHITECTURE.md §2.3](ARCHITECTURE.md#23-driver-online-location-updates-offline)) |
-| Ride | Ride, RideOffer, RideStatusAudit, OutboxEvent |
+| Ride | Ride, RideOffer, RideStatusAudit, OutboxEvent, ReconciliationIssue |
 | Invoice / Payment | Invoice, PaymentTransaction, processed_event |
 | Promotion (shared) | Promotion |
 | Lookup (shared) | ProfileLevel, ProfileType, Country, CarType, CarMake, RideType (+ Redis cache) |
@@ -120,8 +120,9 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - fromStatus ENUM (Ride status), nullable for the first record (`Created`)
 - toStatus ENUM (Ride status)
 - actor ENUM [Passenger, Driver, System]
-- actorId String, nullable (null when actor is System)
+- actorId String, nullable (null when actor is System); the actor's `Users` ID, so a `ride.cancelled` event can be rebuilt from it ([ARCHITECTURE.md §4.3](ARCHITECTURE.md#43-reconciliation-job))
 - createdAt Date
+- Index (`toStatus`, `createdAt`), used to find closed rides for reconciliation
 
 Cancellation is recorded here (`toStatus = Cancelled` + `actor`), no cancellation reason is stored.
 
@@ -134,6 +135,19 @@ Transactional outbox of the Ride module ([ARCHITECTURE.md §3](ARCHITECTURE.md#3
 - payload Json, see the event catalog
 - occurredAt Date
 - publishedAt Date, nullable; set by the relay after it is added to the `ride-events` stream. Partial index on `id` where `publishedAt` is null; TTL index on `publishedAt` (7 days).
+
+## ReconciliationIssue
+One record per inconsistency found by the reconciliation job ([ARCHITECTURE.md §4](ARCHITECTURE.md#4-cross-store-consistency)).
+- id ObjectID
+- check ENUM [C1, C2, C3, C4, C5, C6]
+- subjectId String, the ride ID (C1–C4), invoice ID (C5) or driver profile ID (C6)
+- detail Json, what was expected and what was found (e.g. direction of a C6 mismatch)
+- status ENUM [Open, Resolved, Escalated]
+- repairAttempts Number
+- firstSeenAt Date
+- lastSeenAt Date
+- resolvedAt Date, nullable
+- Unique partial index (`check`, `subjectId`) where `status = Open`
 
 ## Admin
 - id ObjectID

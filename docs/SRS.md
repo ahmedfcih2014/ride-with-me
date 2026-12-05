@@ -197,7 +197,7 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 
 | Store | Entities |
 |---|---|
-| MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin, OutboxEvent |
+| MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin, OutboxEvent, ReconciliationIssue |
 | MySQL | Invoice, PaymentTransaction, processed_event |
 | Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, the `ride-events` stream and its dead-letter stream, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
 
@@ -260,6 +260,7 @@ Rules:
 | NFR-12 | Usability | Apps shall be responsive and usable on mobile browsers. |
 | NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and payment status changes shall be timestamped. |
 | NFR-14 | Reliability | Domain events shall be delivered at least once: written in the same database transaction as the change that raises them (outbox), kept in the stream until the consumer acknowledges them after committing its effects, retried on failure, and moved to a dead-letter stream after repeated failures ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)). |
+| NFR-15 | Reliability | A scheduled reconciliation job shall check that rides (MongoDB), invoices (MySQL) and the driver busy set (Redis) agree: every completed ride has one finalized Ride invoice, every cancelled ride with a driver has one Cancellation invoice, and only drivers on an active ride are busy. Missing invoices and busy-set mismatches shall be repaired automatically (by republishing the ride event, or releasing / marking the driver); value mismatches and orphan invoices shall only be reported. Unresolved issues shall raise an alert ([ARCHITECTURE.md §4](ARCHITECTURE.md#4-cross-store-consistency)). |
 
 ---
 

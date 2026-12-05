@@ -2,9 +2,9 @@
 
 | Item | Value |
 |---|---|
-| Version | 0.4 (Draft) |
+| Version | 0.5 (Draft) |
 | Related | [SRS.md](SRS.md), [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md) |
-| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. Other views (containers, deployment) will be added in later sections. |
+| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. §4 Cross-store consistency and reconciliation. Other views (containers, deployment) will be added in later sections. |
 
 ---
 
@@ -54,8 +54,8 @@ flowchart LR
     RID -- "validate code + snapshot" --> PROMO
     RID -- "ride type snapshot" --> LOOKUP
     RID -- "route distance" --> GW
-    RID -- "findNearby / reserve / release" --> DRV
-    RID -- "hasUnpaidInvoices(userId)" --> INV
+    RID -- "findNearby / reserve / release, reconciliation" --> DRV
+    RID -- "hasUnpaidInvoices(userId), reconciliation reads" --> INV
     RID -- "push to passenger / drivers" --> RT
     RID -. "ride.started / ride.completed / ride.cancelled" .-> INV
     DRV -- "availableForRides" --> PRF
@@ -71,9 +71,9 @@ Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream
 |---|---|---|
 | **Identity** | `Users`, `Admin` (Mongo); OTPs, OTP rate counters, reset tokens (Redis) | All principals and credentials. Register, login, block check at login (FR-IDN-1…5, 7). Forget-password: request OTP, verify OTP, reset password (FR-IDN-6, flow §2.6). Sends the OTP through **Gateways**. Admin login (FR-IDN-8). Exports `isActive(userId)` for Ride, admin-account methods and user `block/unblock` for Admin. |
 | **Profile** | `PassengerProfile`, `DriverProfile` (Mongo) | View/update own profile (FR-PRF-1…4). Creates the profile with the default level when Identity registers a user (FR-IDN-7). Exports `setAvailability(driverId, bool)` for Driver and `setLevel(...)` for Admin (FR-ADM-8). |
-| **Driver** | Redis: GEO index of live locations, last-seen set, busy set | Location updates (FR-DRV-1), go online/offline (FR-DRV-2, 3), flow §2.3. Exports to Ride: `findNearbyDrivers` (online, recently seen, not busy), `reserve(driverId)` and `release(driverId)`, each an atomic Redis script. Consumes no events. |
-| **Ride** | `Ride`, `RideOffer`, `RideStatusAudit`, `OutboxEvent` (Mongo); relay lock (Redis); producer of the `ride-events` stream | Request, offers, accept, status transitions, cancel, rate (FR-RID-*, FR-DRV-4…7), flows §2.1, §2.2, §2.4, §2.5. Writes a `RideStatusAudit` on every status change (FR-RID-14). Reserves the driver on accept and releases them when the ride completes or is cancelled. Publishes ride events for Invoice through its outbox and relay (§3). |
-| **Invoice / Payment** | `Invoice`, `PaymentTransaction`, `processed_event` (MySQL); consumer group `invoice` and `ride-events.dlq` (Redis) | Draft / finalize / cancellation invoices from ride events (FR-INV-1…4, 10). Online payment, payment webhook, passenger pay (FR-INV-5…8). Driver settlement of cancellation invoices, with endpoints restricted to drivers (FR-INV-11, 12). Exports `hasUnpaidInvoices(userId)` for Ride (FR-RID-2). |
+| **Driver** | Redis: GEO index of live locations, last-seen set, busy set | Location updates (FR-DRV-1), go online/offline (FR-DRV-2, 3), flow §2.3. Exports to Ride: `findNearbyDrivers` (online, recently seen, not busy), `reserve(driverId)` and `release(driverId)`, each an atomic Redis script; `listBusy` and `markBusy` for reconciliation (§4.5). Consumes no events. |
+| **Ride** | `Ride`, `RideOffer`, `RideStatusAudit`, `OutboxEvent`, `ReconciliationIssue` (Mongo); relay and reconcile locks (Redis); producer of the `ride-events` stream | Request, offers, accept, status transitions, cancel, rate (FR-RID-*, FR-DRV-4…7), flows §2.1, §2.2, §2.4, §2.5. Writes a `RideStatusAudit` on every status change (FR-RID-14). Reserves the driver on accept and releases them when the ride completes or is cancelled. Publishes ride events for Invoice through its outbox and relay (§3). Runs the cross-store reconciliation job (§4). |
+| **Invoice / Payment** | `Invoice`, `PaymentTransaction`, `processed_event` (MySQL); consumer group `invoice` and `ride-events.dlq` (Redis) | Draft / finalize / cancellation invoices from ride events (FR-INV-1…4, 10). Online payment, payment webhook, passenger pay (FR-INV-5…8). Driver settlement of cancellation invoices, with endpoints restricted to drivers (FR-INV-11, 12). Exports `hasUnpaidInvoices(userId)` for Ride (FR-RID-2) and the read-only `getInvoiceStates` / `listInvoices` for reconciliation (§4.5). |
 | **Admin** | None (orchestration only) | All admin-facing endpoints and their RBAC (FR-ADM-7). Admin accounts and roles through Identity (FR-ADM-6); lookups and promotions CRUD through the shared sub-modules (FR-ADM-1, 2, 9); users, rides and reports through methods exported by Identity, Profile, Ride and Invoice (FR-ADM-3…5, 8). Exports nothing. |
 | **Auth** (shared sub-module) | None (signing keys from config) | Signs and verifies access tokens; `AuthGuard` (valid token) and `RolesGuard` (admin roles, profile type) used by every controller (NFR-4, FR-ADM-7). The token carries `userId`, `profileType`, `profileId` (or `adminId`, `role`). It reads no module data. Token lifetime, refresh and revocation of blocked users' tokens are Report 2 A9. |
 | **Promotion** (shared sub-module) | `Promotion` (Mongo) | CRUD service used by Admin (FR-ADM-9). Lookup by code used by Ride at request time to validate the code and build `promotionSnapshot` (FR-RID-1, DR-1h). No controllers of its own. |
@@ -94,6 +94,8 @@ Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream
 | Ride | Driver | `findNearbyDrivers(point, radiusMiles): driverId[]` | Nearest-driver search (FR-RID-4). |
 | Ride | Driver | `reserve(driverId): boolean` | On accept: atomically mark the driver busy; fails if the driver is offline, not recently seen, or already busy (FR-RID-6). |
 | Ride | Driver | `release(driverId)` | On ride completed or cancelled after assignment: remove the driver from the busy set. |
+| Ride | Invoice | `getInvoiceStates(rideIds)`, `listInvoices(from, to)` | Reconciliation checks C1–C5, read-only (§4). |
+| Ride | Driver | `listBusy()`, `markBusy(driverId)` | Reconciliation check C6 (§4). |
 | Ride, Invoice | Realtime | `pushToUser(userId, event)` | SSE notifications (FR-DRV-4, FR-RID-5, 7, payment status). |
 | Identity | Auth | `signToken(claims)` | Login and admin login (FR-IDN-4, 8). |
 | Identity | Gateways (SmsGateway) | `send(mobile, message)` | Deliver the OTP (FR-IDN-6). |
@@ -114,7 +116,7 @@ Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream
 
 Driver availability (reserve / release) uses **synchronous** calls, not events: two passengers may accept offers from the same driver at the same moment, and only an atomic check-and-set inside the accept request can stop both from winning (flow §2.2).
 
-Ride never calls Invoice to create or change invoices; it only publishes events. Its only synchronous call into Invoice is the read-only `hasUnpaidInvoices` check.
+Ride never calls Invoice to create or change invoices; it only publishes events. Its synchronous calls into Invoice are read-only: the `hasUnpaidInvoices` check and the reconciliation reads (§4.5). A missing invoice is repaired by republishing the ride event, never by a call.
 
 Channel names, payloads, idempotency keys and delivery guarantees are in the event catalog (§3).
 
@@ -122,7 +124,7 @@ Channel names, payloads, idempotency keys and delivery guarantees are in the eve
 
 1. **No cycles.** Allowed call directions follow §1.1. In particular:
    - Ride → Driver (search, reserve, release); Driver never calls Ride. Driver knows who is on an active ride from its Redis **busy set**, which Ride keeps through `reserve` / `release`. This answers FR-DRV-3 (no going offline while busy) and keeps the FR-RID-4 search inside Redis for NFR-1.
-   - Ride → Invoice is one read method plus events; Invoice never calls Ride. Anything Invoice needs from the ride (prices, snapshots, payment method, user) travels in the event payload.
+   - Ride → Invoice is read-only methods plus events; Invoice never calls Ride. Anything Invoice needs from the ride (prices, snapshots, payment method, user) travels in the event payload.
    - Ride → Identity (`isActive`) and Identity → Profile; neither Profile nor Identity calls Ride.
    - Admin is a pure consumer: it calls Identity, Profile, Ride, Invoice, Promotion and Lookup, and nothing calls Admin. Admin account data lives in Identity with the other credentials, so admin login needs no call into Admin.
 2. **Shared sub-modules depend on nothing domain-specific.** Auth, Promotion, Lookup and Realtime must not import any domain module. Auth guards rely only on the token, never on a call into Identity.
@@ -641,8 +643,82 @@ Order independence for one ride:
 |---|---|
 | `OutboxEvent` (Mongo, Ride) | Fields in [DATA_MODEL.md](DATA_MODEL.md#outboxevent). Partial index on `_id` where `publishedAt = null` for the relay query. TTL index on `publishedAt` (7 days); unpublished documents have no `publishedAt` and are never deleted by it. |
 | `processed_event` (MySQL, Invoice) | Primary key `(eventId, consumer)`. Rows older than 30 days may be purged; by then the stream no longer holds the event. |
-| Redis persistence | AOF on, `appendfsync everysec`. At most about 1 s of stream writes can be lost if Redis crashes; such events are already marked published in the outbox, so the reconciliation job (A5) is the safety net. |
+| Redis persistence | AOF on, `appendfsync everysec`. At most about 1 s of stream writes can be lost if Redis crashes; such events are already marked published in the outbox, so the reconciliation job (§4) is the safety net. |
 | Redis eviction | `maxmemory-policy volatile-lru`, and every cache key has a TTL. Streams, the relay lock and driver sets have no TTL, so memory pressure evicts only cache entries, never events. |
 | Monitoring (A15) | Outbox backlog (count with `publishedAt = null`, oldest age), stream pending count per group, DLQ length (alert when > 0), handler errors by `type`. |
 
-Still out of A4 and left to their own items: the reconciliation job that cross-checks rides and invoices (A5), payment timeouts and other timers (A10), and the full ADR write-ups for these decisions (A8).
+Still out of A4 and left to their own items: the reconciliation job that cross-checks rides and invoices (§4), payment timeouts and other timers (A10), and the full ADR write-ups for these decisions (A8).
+
+---
+
+## 4. Cross-Store Consistency
+
+Consistency between MongoDB, MySQL and Redis (Report 2 A5). No transaction spans two stores, so each place where one action writes to two stores says how the stores reach agreement, and a reconciliation job checks that they did.
+
+### 4.1 Where an Action Writes to Two Stores
+
+| Action | Stores | Pattern | Normal path | If a step is lost (crash, lost message) |
+|---|---|---|---|---|
+| Ride status change → invoice (start, complete, cancel) | Mongo (Ride) → MySQL (Invoice) | **Choreographed saga, forward recovery only**, through the outbox (§3) | Outbox in the same Mongo transaction, at-least-once delivery, idempotent consumer. | Retries and DLQ (§3.2); then reconciliation checks C1, C2 republish the event. |
+| Accept an offer | Redis (Driver busy set) + Mongo (Ride) | **Reserve, then commit, compensate on failure** (§2.2) | `reserve` before the Mongo transaction; `release` if the transaction aborts. | Crash between `reserve` and commit leaves the driver busy with no ride → check C6. |
+| Complete or cancel a ride | Mongo (Ride) + Redis (Driver busy set) | Commit, then `release` | `release` right after the commit. | Crash before `release` leaves the driver busy forever → check C6. |
+| Online payment (session, webhook) | MySQL (Invoice) + payment provider | Commit Pending, then call the gateway (§2.4, §2.5b) | Webhook updates the transaction. | Missing session is repaired by event redelivery (§3.5). A Pending transaction with no webhook is a payment timeout (A10), not part of this section. |
+| Go online / offline | Mongo (Profile `availableForRides`) + Redis (Driver GEO) | Redis is the **source of truth** for search; the profile flag is for display only | Both written in the same request (§2.3). | A mismatch never affects matching. The stale-driver job (A10) also sets `availableForRides = false` for every driver it removes. |
+
+**Why the ride → invoice saga has no compensating steps.** Ride's step is committed first and is never undone by Invoice. Invoice's steps cannot be rejected for a business reason: the event already carries everything needed, and a failed or missing payment does not change the ride; it only leaves the invoice Pending, which blocks the passenger (FR-RID-2). The only failures are technical (database down, bug, lost message), and the answer to those is always to **retry forward** until the invoice exists, never to roll the ride back.
+
+### 4.2 Invariants
+
+| # | Invariant | Stores | Auto-repair |
+|---|---|---|---|
+| C1 | Every `Completed` or `Rated` ride has exactly one `Ride` invoice, and it is not `Draft`; if the ride is `online` and the invoice `Pending`, its Pending transaction has a `gatewayReference`. | Mongo ↔ MySQL | Yes: republish `ride.completed`. |
+| C2 | Every `Cancelled` ride that had a driver has exactly one `Cancellation` invoice for the cancelling user, amount = the fee from `rideTypeSnapshot`. | Mongo ↔ MySQL | Yes: republish `ride.cancelled`. |
+| C3 | A `Cancelled` ride that had no driver has no invoice. A ride that was never `Ongoing` has no `Ride` invoice. | Mongo ↔ MySQL | No: report only. |
+| C4 | Invoice values match the ride: `userId` (passenger for `Ride`, canceller for `Cancellation`), `paymentMethod`, and `total = acceptedPrice + extraWaitingMinute × extraWaitingMinutePrice`. | Mongo ↔ MySQL | No: report only. Money is never changed automatically. |
+| C5 | Every invoice references a ride that exists. | MySQL → Mongo | No: report only. |
+| C6 | `drivers:busy` equals the set of drivers on rides in `WaitingDriver`, `DriverArrived`, `Ongoing` or `Arrived`. | Mongo ↔ Redis | Yes, after two runs in a row (§4.4): busy with no such ride → `release`; such ride but not busy → `markBusy`. |
+
+Not checked here: invoice ↔ transaction consistency, which lives in one MySQL database and is kept by its ACID transactions (FR-INV-9, state machines in A7). A `Ride` invoice in `Draft` for a ride still in `Ongoing` or `Arrived` is not an error, and a missing one is not either: `ride.completed` creates it (§3.5).
+
+### 4.3 Reconciliation Job
+
+```mermaid
+flowchart TD
+    START(["Every 15 min, holder of reconcile:lock"]) --> WIN["Window: rides closed between now − 24 h and now − 10 min<br/>(RideStatusAudit toStatus Completed or Cancelled)"]
+    WIN --> INVQ["Invoice.getInvoiceStates(rideIds)"]
+    INVQ --> CHK["Check C1 to C4 per ride"]
+    START --> ORPH["Invoice.listInvoices(created in window) → check C5"]
+    START --> BUSY["Driver.listBusy() vs active assigned rides → check C6"]
+    CHK & ORPH & BUSY --> ISS["Upsert ReconciliationIssue per failure;<br/>resolve open issues that now pass"]
+    ISS --> REP{"Auto-repairable,<br/>attempts < 3?"}
+    REP -- yes --> FIX["Republish event via outbox,<br/>or release / markBusy"]
+    REP -- no --> ESC["Status Escalated, error log, alert"]
+```
+
+- **Owner: Ride.** The job needs ride data, and the only allowed repair for invoices is a ride event, which only Ride may publish. It reads Invoice and Driver through new **read-only** exported methods (§4.5), in the same directions Ride already calls them, so no dependency cycle is added (§1.4). Invoice still never calls Ride.
+- **Schedule:** every 15 minutes over closed rides in `[now − 24 h, now − 10 min]`, and a nightly full pass over the last 30 days. The 10-minute grace is longer than the full retry period of an event (about 5 minutes, §3.2), so the job does not race normal delivery. Only one instance runs it, holding the Redis lock `reconcile:lock`. Batches of 500 rides.
+- **Finding closed rides** uses `RideStatusAudit` (`toStatus` in `Completed`, `Cancelled`, by `createdAt`), so no new field is needed on Ride. Index: `RideStatusAudit (toStatus, createdAt)`.
+- **Republish** builds the event from the Ride document and its audit with the **same builder** the normal path uses, writes it to the outbox with a new `eventId`, and lets the relay deliver it. The new `eventId` is safe because Invoice also dedupes on `(rideId, type)` (§3.5). This also repairs a missing payment session, since a duplicate `ride.completed` still runs step 2. For `ride.cancelled`, the canceller comes from the `Cancelled` audit record (`actor`, `actorId` = Users ID) and `fee` from `rideTypeSnapshot`.
+- **Limits:** at most **3** repair attempts per issue, one per run. After that the issue is `Escalated`: error log, metric, alert (A15), and a person looks at it (e.g. the event is in the DLQ for a bug). An open issue that passes on a later run becomes `Resolved`.
+- **Report-only checks** (C3, C4, C5) are never repaired: they mean a bug or a manual data change, and fixing money automatically could hide it.
+
+### 4.4 Avoiding False Positives
+
+The job reads Mongo, MySQL and Redis one after another, so it can see a state that is changing under it:
+- **Invoices (C1–C5):** rides closed in the last 10 minutes are skipped, so events still being delivered or retried are not counted as missing.
+- **Busy set (C6):** a driver is reserved before the accept transaction commits, and released just after a ride closes, so one read of both stores can disagree for a moment. A C6 issue is repaired only if the **same** mismatch (same driver, same direction) is found again on the next run, 15 minutes later; an accept or a release never takes that long. A mismatch seen once is recorded and dropped if it is gone next run.
+
+### 4.5 New Interfaces and Data
+
+Exported methods added for the job (all called by Ride):
+
+| Provider | Method | Used for |
+|---|---|---|
+| Invoice | `getInvoiceStates(rideIds): { rideId, type, status, userId, paymentMethod, total, grandTotal, hasPendingTransactionWithoutReference }[]` | C1–C4. Read-only. |
+| Invoice | `listInvoices(createdFrom, createdTo): { id, rideId, type }[]` | C5. Read-only, paged. Needs `Invoice.createdAt` (Report 2 N2). |
+| Driver | `listBusy(): driverId[]` | C6. |
+| Driver | `markBusy(driverId)` | C6 repair only: `SADD drivers:busy`, no online / fresh check (unlike `reserve`). |
+
+`ReconciliationIssue` (Mongo, owned by Ride) keeps one record per open issue, so attempts can be counted and the two-run rule of §4.4 applied: fields in [DATA_MODEL.md](DATA_MODEL.md#reconciliationissue).
+
+Metrics (A15): issues opened, repaired and escalated per check; job duration; rides checked per run. Any `Escalated` issue raises an alert.
