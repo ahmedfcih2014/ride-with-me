@@ -2,9 +2,9 @@
 
 | Item | Value |
 |---|---|
-| Version | 0.6 (Draft) |
+| Version | 0.7 (Draft) |
 | Related | [SRS.md](SRS.md), [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md) |
-| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. §4 Cross-store consistency and reconciliation. §5 Real-time delivery (SSE) at scale. Other views (containers, deployment) will be added in later sections. |
+| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. §4 Cross-store consistency and reconciliation. §5 Real-time delivery (SSE) at scale. §6 Invoice and payment transaction state machines. Other views (containers, deployment) will be added in later sections. |
 
 ---
 
@@ -79,7 +79,7 @@ Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream
 | **Promotion** (shared sub-module) | `Promotion` (Mongo) | CRUD service used by Admin (FR-ADM-9). Lookup by code used by Ride at request time to validate the code and build `promotionSnapshot` (FR-RID-1, DR-1h). No controllers of its own. |
 | **Lookup** (shared sub-module) | `Country`, `CarType`, `CarMake`, `RideType`, `ProfileType`, `ProfileLevel` (Mongo) + Redis cache | CRUD service used by Admin; read-through cached reads used by every module (FR-ADM-1, 2, NFR-3). Public read endpoints (countries, ride types, car types, car makes) are served by this sub-module; write endpoints only through Admin. |
 | **Realtime / SSE** (shared sub-module) | SSE connections; Redis: per-user event buffers `sse:buf:*`, channels `sse:notify:*` | SSE subscribe endpoint with `Last-Event-ID` resume; holds client streams and exports `pushToUser(userId, type, data)` and `pushToUsers(...)`. Ride and Invoice push through it (FR-DRV-4, FR-RID-5, 7, payment status). Cross-instance delivery, reconnect and the SSE event catalog: §5. |
-| **Gateways** | None (adapters only) | Outbound adapters to third parties, each behind an interface so it can be swapped: **SmsGateway** `send(mobile, message)`, v1 binds the fake implementation that writes to the log (FR-IDN-6); **PaymentGateway** `createSession`, `verifyWebhook` (FR-INV-4…6); **MapsGateway** `routeDistanceMiles` (`distanceMile`). The payment webhook endpoint is handled by Invoice, which uses PaymentGateway to verify it. |
+| **Gateways** | None (adapters only) | Outbound adapters to third parties, each behind an interface so it can be swapped: **SmsGateway** `send(mobile, message)`, v1 binds the fake implementation that writes to the log (FR-IDN-6); **PaymentGateway** `createSession`, `verifyWebhook`, `getStatus`, `expireSession`, `refund` (FR-INV-4…6, §6); **MapsGateway** `routeDistanceMiles` (`distanceMile`). The payment webhook endpoint is handled by Invoice, which uses PaymentGateway to verify it. |
 
 ### 1.3 Cross-Module Interfaces
 
@@ -101,7 +101,7 @@ Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream
 | Identity | Gateways (SmsGateway) | `send(mobile, message)` | Deliver the OTP (FR-IDN-6). |
 | Identity | Profile | `createForUser(user, profileType)` | Profile with default level on register (FR-IDN-7). |
 | Driver | Profile | `setAvailability(driverId, available)` | Online/offline (FR-DRV-2, 3). |
-| Invoice | Gateways (PaymentGateway) | `createSession(...)`, `verifyWebhook(...)` | Online payment (FR-INV-4…6, 8, 11). |
+| Invoice | Gateways (PaymentGateway) | `createSession(...)`, `verifyWebhook(...)`, `getStatus(...)`, `expireSession(...)`, `refund(...)` | Online payment, status check and refunds (FR-INV-4…6, 8, 11, 13; §6). |
 | Admin | Promotion | `create / update / delete / list` | Promotion CRUD (FR-ADM-9). |
 | Admin | Lookup | `create / update / delete / list` (invalidates cache) | Lookup CRUD (FR-ADM-1, 2). |
 | Admin | Identity | Admin accounts: `create / update / delete / list / setRole` | Admin management (FR-ADM-6). |
@@ -139,7 +139,7 @@ Sequence diagrams for the main flows (Report 2 A3). Participants are the backend
 Conventions used in every flow:
 - **Status change** = a conditional update on the expected current status (`update Ride where _id = :id and status = <from>`) plus a `RideStatusAudit` insert. If no document matched, the transition is rejected with 409. This is how a status change racing a cancel, or two accepts, is resolved: the first write wins.
 - **Event bus** = Ride writes the event to its outbox **in the same Mongo transaction** as the status change and audit; a relay publishes it to the Redis Stream `ride-events`; Invoice consumes it in group `invoice` (§3). Delivery is at-least-once; consumers are idempotent (NFR-9) by `eventId` and by the unique key `(rideId, type)`.
-- **SSE events** used below: `ride.requested`, `ride.offer`, `ride.no_drivers`, `ride.assigned`, `ride.closed`, `ride.driver_arrived`, `ride.started`, `ride.completed`, `ride.cancelled`, `payment.required`, `payment.succeeded`, `payment.failed`. Payloads and delivery: §5.
+- **SSE events** used below: `ride.requested`, `ride.offer`, `ride.no_drivers`, `ride.assigned`, `ride.closed`, `ride.driver_arrived`, `ride.started`, `ride.completed`, `ride.cancelled`, `payment.required`, `payment.succeeded`, `payment.failed`, `payment.refunded`. Payloads and delivery: §5.
 - Endpoint paths are working names; the contracts are defined in the OpenAPI spec (A14).
 
 ### 2.1 Request a Ride and Notify Nearest Drivers
@@ -333,24 +333,28 @@ sequenceDiagram
         INV->>BUS: XACK
     else online
         INV->>DB: compute totals, invoice Pending, insert PaymentTransaction Pending + processed_event (one transaction)
-        INV->>PG: createSession(transactionId, amount)
+        INV->>PG: createSession(transactionId, amount, expires in 30 min)
         PG->>PSP: create checkout session
         PSP-->>PG: gatewayReference, paymentUrl
-        INV->>DB: save gatewayReference
+        INV->>DB: save gatewayReference, paymentUrl
         INV->>RT: pushToUser(passenger, payment.required with paymentUrl)
         RT-->>P: SSE payment.required
         INV->>BUS: XACK
         P->>PSP: pays on the provider page
         PSP->>INV: POST /payments/webhook
         INV->>PG: verifyWebhook(signature)
-        INV->>DB: lock transaction by gatewayReference
-        alt transaction already Paid or Rejected
-            INV-->>PSP: 200, ignored (duplicate delivery)
-        else success and amount = sum of invoice grandTotal
-            INV->>DB: transaction Paid, linked invoices Paid (one transaction)
+        INV->>DB: lock transaction by transactionId (client reference), apply §6.3
+        alt duplicate, or no transition from the current status
+            INV-->>PSP: 200, ignored
+        else success, amount matches, all linked invoices Pending
+            INV->>DB: transaction Paid, linked invoices Paid + audit (one transaction)
             INV->>RT: pushToUser(passenger, payment.succeeded)
-        else failure or amount mismatch
-            INV->>DB: transaction Rejected, invoices stay Pending
+        else success, but amount mismatch or an invoice already Paid
+            INV->>DB: transaction Refunding + audit
+            INV->>PG: refund(gatewayReference, capturedAmount)
+            INV->>RT: pushToUser(passenger, payment.refunded)
+        else failure
+            INV->>DB: transaction Rejected + audit, invoices stay Pending
             INV->>RT: pushToUser(passenger, payment.failed)
         end
         INV-->>PSP: 200
@@ -361,8 +365,8 @@ sequenceDiagram
 - **Event handling** (idempotency, retries, the payment-session step after a crash) follows §3.5.
 - **Pricing inputs in both events:** `ride.started` and `ride.completed` both carry `rideId`, the passenger `userId`, `paymentMethod`, `acceptedPrice`, `extraWaitingMinute`, `extraWaitingMinutePrice` and `promotionSnapshot`. If `ride.started` is lost or arrives late, `ride.completed` creates the invoice instead (an upsert on `(rideId, type)`), so a ride never gets two invoices and never ends up without one.
 - The external gateway call happens **outside** any MySQL transaction: the transaction row is committed as Pending first, then the session is created.
-- **A payment that never arrives:** the invoice stays Pending, so the passenger cannot request another ride (FR-RID-2) until they pay it through flow §2.5b. Timeouts for Pending transactions with no webhook are A10.
-- **Rejected attempt:** the invoice stays **Pending**; a new attempt creates a new transaction (§2.5b).
+- **A payment that never arrives:** the session expires after 30 minutes and the transaction becomes Expired (§6.4); the invoice stays Pending, so the passenger cannot request another ride (FR-RID-2) until they pay it through flow §2.5b.
+- **Rejected or expired attempt:** the invoice stays **Pending**; a new attempt creates a new transaction (§6.5). All statuses and transitions: §6.
 
 ### 2.5 Cancellation and Settling Invoices
 FR-RID-9, FR-DRV-7, FR-INV-8, FR-INV-10…12.
@@ -420,21 +424,29 @@ sequenceDiagram
         U->>INV: POST /invoices/settle (invoiceIds or all)
     end
     INV->>DB: begin, SELECT invoices FOR UPDATE
-    break any invoice not owned by caller, not Pending, or already in a Pending transaction
+    break any invoice not owned by caller or not Pending
+        INV->>DB: rollback
+        INV-->>U: 409
+    end
+    opt same invoice set already in a Pending transaction with a live session
+        INV->>DB: rollback
+        INV-->>U: 200 existing paymentUrl (resume)
+    end
+    break any invoice in a different Pending transaction
         INV->>DB: rollback
         INV-->>U: 409
     end
     INV->>DB: insert PaymentTransaction Pending (amount = sum of grandTotal), link invoices, commit
-    INV->>PG: createSession(transactionId, amount)
+    INV->>PG: createSession(transactionId, amount, expires in 30 min)
     PG->>PSP: create checkout session
     PSP-->>PG: gatewayReference, paymentUrl
-    INV->>DB: save gatewayReference
+    INV->>DB: save gatewayReference, paymentUrl
     INV-->>U: 200 paymentUrl
     Note over U,PSP: Result arrives by webhook, handled as in §2.4. On success all linked invoices become Paid in one MySQL transaction.
 ```
 
 - A passenger with any unpaid invoice is rejected at ride request (§2.1, step 3) until it is paid here.
-- An invoice may belong to only **one Pending transaction at a time**; the row lock plus this check stops double payment from two tabs or a settle racing a single pay.
+- An invoice may belong to only **one Pending transaction at a time**; the row lock plus this check stops double payment from two tabs or a settle racing a single pay. Asking again for the same invoice(s) resumes the existing session (§6.5).
 - A driver's unpaid invoices block nothing (FR-INV-12); settling is optional for them in v1.
 
 ### 2.6 Forget Password (OTP)
@@ -678,7 +690,7 @@ Consistency between MongoDB, MySQL and Redis (Report 2 A5). No transaction spans
 | C5 | Every invoice references a ride that exists. | MySQL → Mongo | No: report only. |
 | C6 | `drivers:busy` equals the set of drivers on rides in `WaitingDriver`, `DriverArrived`, `Ongoing` or `Arrived`. | Mongo ↔ Redis | Yes, after two runs in a row (§4.4): busy with no such ride → `release`; such ride but not busy → `markBusy`. |
 
-Not checked here: invoice ↔ transaction consistency, which lives in one MySQL database and is kept by its ACID transactions (FR-INV-9, state machines in A7). A `Ride` invoice in `Draft` for a ride still in `Ongoing` or `Arrived` is not an error, and a missing one is not either: `ride.completed` creates it (§3.5).
+Not checked here: invoice ↔ transaction consistency, which lives in one MySQL database and is kept by its ACID transactions (FR-INV-9, state machines in §6). A `Ride` invoice in `Draft` for a ride still in `Ongoing` or `Arrived` is not an error, and a missing one is not either: `ride.completed` creates it (§3.5).
 
 ### 4.3 Reconciliation Job
 
@@ -812,7 +824,7 @@ sequenceDiagram
 - **Open the stream first, then load state over REST**, so nothing that happens during the load is missed.
 - **Ride events only move forward.** The client applies a ride SSE event only if its `status` is later in the state machine (SRS §3.4.1) than the status it shows; an older one (e.g. after a REST reload) is ignored. `ride.cancelled` and `ride.closed` always win over earlier statuses.
 - **Offers** are a set keyed by `offerId`; a repeat replaces the earlier one. Offers past `expiresAt` are hidden by the client.
-- **Payment events** are keyed by `transactionId`; on `payment.succeeded` or `payment.failed` the client reloads the invoice.
+- **Payment events** are keyed by `transactionId`; on `payment.succeeded`, `payment.failed` or `payment.refunded` the client reloads the invoice.
 - On **`resync`**, the client drops its local state and reloads: passenger → active ride (FR-RID-10), its offers, unpaid invoices; driver → active ride and unpaid Cancellation invoices. Ride requests older than the 10-minute buffer are not restored; they are close to their offer window anyway (15 min, FR-DRV-5).
 
 ### 5.5 SSE Event Catalog
@@ -829,7 +841,9 @@ Wire format: `id: <buffer entry ID>`, `event: <type>`, `data: <JSON>`. Every `da
 | `ride.driver_arrived`, `ride.started`, `ride.completed` | Passenger | Ride (§2.4) | `rideId`, `status` |
 | `ride.cancelled` | The other party | Ride (§2.5a) | `rideId`, `status`, `cancelledByRole` |
 | `payment.required` | Payer | Invoice (§2.4) | `transactionId`, `invoiceIds`, `amount`, `paymentUrl` |
-| `payment.succeeded`, `payment.failed` | Payer | Invoice (§2.4, §2.5b) | `transactionId`, `invoiceIds` |
+| `payment.succeeded` | Payer | Invoice (§6.3) | `transactionId`, `invoiceIds` |
+| `payment.failed` | Payer | Invoice (§6.3) | `transactionId`, `invoiceIds`, `reason` (`rejected`, `expired`) |
+| `payment.refunded` | Payer | Invoice (§6.3) | `transactionId`, `amount`, `status` (`requested`, `done`) |
 | `resync` | One connection | Realtime (§5.3) | none |
 
 Only the user the event is addressed to receives it (NFR-6); payloads hold no data about other users beyond what the flow needs (no mobile numbers). The admin portal has no SSE in v1.
@@ -844,3 +858,114 @@ Only the user the event is addressed to receives it (NFR-6); payloads hold no da
 Each instance keeps **one** dedicated Redis connection for subscriptions (a subscribed connection cannot run other commands) and uses its normal pool for `XADD` / `XRANGE`. If Redis later runs as a cluster, the channels move to sharded pub/sub (`SSUBSCRIBE` / `SPUBLISH`) with the same names.
 
 Metrics (A15): open streams per instance, pushes per type, pushes with no subscriber (`PUBLISH` returned 0), replays vs `resync`s on reconnect, push-to-write latency.
+
+---
+
+## 6. Invoice and Payment Transaction State Machines
+
+Statuses, transitions, guards and who triggers each one (Report 2 A7). Both machines live in MySQL and are owned by Invoice; every transition below is one MySQL transaction (FR-INV-9).
+
+### 6.1 Rules for Every Transition
+
+- **Conditional update:** `UPDATE ... SET status = :to WHERE id = :id AND status = :from` after `SELECT ... FOR UPDATE`. Zero rows changed means another request already moved it: the caller treats it as a duplicate (webhooks, events) or returns 409 (user requests).
+- **Audit:** every status change of an invoice or a transaction inserts a `payment_status_audit` row (entity, from, to, reason, time) in the same MySQL transaction (NFR-13).
+- **Links:** an invoice ↔ transaction link is a row in `invoice_payment_transaction`; one row per attempt, so failed and expired attempts stay traceable. `Invoice.paidTransactionId` points only to the transaction that paid it.
+- **No partial outcome:** a transaction succeeds or fails for **all** of its invoices together (FR-INV-11).
+- **External calls** (create session, refund, status query) happen **outside** MySQL transactions: the row is committed first, then the gateway is called, then the result is saved.
+
+### 6.2 Invoice
+
+```mermaid
+stateDiagram-v2
+    [*] --> Draft: ride.started (type Ride)
+    [*] --> Pending: ride.cancelled with driver (type Cancellation)
+    Draft --> Paid: ride.completed, cash
+    Draft --> Pending: ride.completed, online
+    Pending --> Paid: linked transaction succeeds
+    Paid --> [*]
+```
+
+| From | Trigger | Guard | To | Side effects |
+|---|---|---|---|---|
+| — | `ride.started` (§3.5) | No invoice `(rideId, Ride)` yet | Draft | Values from the event; not payable, not shown as owed. |
+| — | `ride.cancelled`, `driverAssigned = true` (§3.5) | No invoice `(rideId, Cancellation)` yet | Pending | `paymentMethod = online`, no discount, `grandTotal = fee` (+ VAT rule, N7). |
+| Draft | `ride.completed`, `cash` | — | Paid | Totals computed and frozen (FR-INV-2); `paidAt`; no transaction (cash is collected by the driver). |
+| Draft | `ride.completed`, `online` | — | Pending | Totals computed and frozen; first transaction created (§6.3). |
+| Pending | A linked transaction moves to **Paid** (§6.3) | Invoice still Pending | Paid | `paidTransactionId`, `paidAt`. |
+
+- **Paid is final.** No transition leaves it. Refunds (§6.3) apply only to money that never paid an invoice, so a Paid invoice never goes back to Pending.
+- **Amounts are frozen** once an invoice leaves Draft; nothing changes `total`, `discount`, `vat` or `grandTotal` afterwards (reconciliation C4 only reports).
+- **Rejected or expired attempts do not change the invoice**: it stays Pending and keeps blocking the passenger (FR-RID-2) until a later attempt succeeds.
+- **"In payment"** is not a status: an invoice is locked when it is linked to a transaction in Pending. This is computed from the link table, so it can never drift from the transaction.
+
+### 6.3 Payment Transaction
+
+```mermaid
+stateDiagram-v2
+    [*] --> Pending: pay / settle / online ride completed
+    Pending --> Paid: success, amount ok, all invoices Pending
+    Pending --> Rejected: failure
+    Pending --> Expired: session expired
+    Pending --> Refunding: success, amount mismatch or an invoice already Paid
+    Rejected --> Paid: late success, amount ok, all invoices Pending
+    Expired --> Paid: late success, amount ok, all invoices Pending
+    Rejected --> Refunding: late success, otherwise
+    Expired --> Refunding: late success, otherwise
+    Refunding --> Refunded: refund confirmed
+    Paid --> [*]
+    Refunded --> [*]
+```
+
+| Status | Meaning |
+|---|---|
+| Pending | Session created (or being created); the payer may still pay. Its invoices are locked. |
+| Paid | Money captured and applied: all linked invoices are Paid. Final. |
+| Rejected | The gateway reported a failed payment. No money captured. |
+| Expired | The session ended with no payment (gateway expiry, or the status check in §6.4). No money captured. |
+| Refunding | Money was captured but could not be applied; a refund is requested and retried until confirmed. |
+| Refunded | The refund is confirmed. Final. |
+
+| From | Trigger | Guard | To | Side effects |
+|---|---|---|---|---|
+| — | Online ride completed (§3.5), `POST /invoices/:id/pay`, `POST /invoices/settle` (§2.5b) | Every invoice: owned by the caller, Pending, not locked (§6.5) | Pending | Link rows; `amount = Σ grandTotal`; then `createSession` with `sessionExpiresAt = now + 30 min`; save `gatewayReference`, `paymentUrl`; SSE `payment.required`. |
+| Pending | Webhook **success** | `capturedAmount = amount` and all linked invoices Pending | Paid | All invoices → Paid in the same MySQL transaction; SSE `payment.succeeded`. |
+| Pending | Webhook **success** | Otherwise (amount mismatch, or an invoice already Paid) | Refunding | `capturedAmount`, `failureReason`; then `refund`; SSE `payment.refunded`. Invoices unchanged. |
+| Pending | Webhook **failure** | — | Rejected | `failureReason`; SSE `payment.failed` (`reason = rejected`). |
+| Pending | Webhook **session expired**, or status check after `sessionExpiresAt` + 5 min returns "not paid" (§6.4) | — | Expired | SSE `payment.failed` (`reason = expired`). |
+| Rejected, Expired | **Late** webhook success, or status check returns "paid" | Same as Pending → Paid | Paid | As Pending → Paid. The money was taken, so it is honoured if the invoices are still unpaid. |
+| Rejected, Expired | Late success | Otherwise | Refunding | As Pending → Refunding. |
+| Refunding | Refund confirmed (sync answer or webhook) | — | Refunded | `refundedAt`; SSE `payment.refunded` (`status = done`). |
+| Refunding | Refund call fails | — | Refunding | `refundAttempts + 1`; retried by the payment job (§6.4); after 5 attempts, alert (A15) and handle manually. |
+| Paid, Refunded | Any webhook | — | (no change) | Duplicate or out-of-order delivery; ignored with 200. |
+| Rejected, Expired | Failure or expiry webhook | — | (no change) | Ignored with 200. |
+
+`Refunded` therefore has one source in v1: **money captured that cannot be applied** (double payment from an old session, a late success after a newer attempt paid, or a wrong amount). Customer-requested refunds are out of scope.
+
+### 6.4 Webhook and Status Check
+
+- **Finding the transaction:** `createSession` passes our `transactionId` as the gateway's client reference, and the webhook is matched on it (and checked against `gatewayReference` when saved). This still works if the process crashed before `gatewayReference` was stored.
+- **Verify, then lock:** `PaymentGateway.verifyWebhook` checks the signature and returns a normalized result `{ kind: success | failure | expired | refund_succeeded | refund_failed, transactionId, gatewayReference, capturedAmount }`. An invalid signature gets 401 and changes nothing. Then the transaction row is locked and the tables above apply. The endpoint always answers 200 for a valid but no-op webhook, so the gateway stops retrying.
+- **Status check for silent sessions:** a transaction still Pending 5 minutes after `sessionExpiresAt` is resolved with `PaymentGateway.getStatus(gatewayReference)`: paid → as a success webhook; failed / expired / unknown → Expired (and `expireSession` best-effort). A transaction in Refunding is retried with `refund`. Both run in the periodic payment job, whose schedule belongs to timers and jobs (A10).
+
+New PaymentGateway methods: `getStatus(gatewayReference)`, `expireSession(gatewayReference)`, `refund(gatewayReference, amount)`, next to `createSession` and `verifyWebhook`.
+
+### 6.5 Starting a New Attempt
+
+| Request | Rule |
+|---|---|
+| Passenger pays one invoice (FR-INV-8) | If the invoice is locked by a Pending transaction **for exactly this invoice** whose session has not expired, return its `paymentUrl` again (resume, no new session). If locked by any other Pending transaction → 409. Otherwise create a new Pending transaction. |
+| Driver settles one, several or all (FR-INV-11) | Same, for the set: an existing Pending transaction with **exactly the same set** is resumed; any overlap with a different Pending transaction → 409. `all` means every Pending, unlocked Cancellation invoice of the driver at that moment. |
+| Online ride completes (§3.5) | The first attempt is created automatically; later attempts are started by the passenger as above. |
+
+Since a session lives at most 30 minutes (plus the 5-minute check), an abandoned checkout locks an invoice for at most about 35 minutes. A Pending transaction is never cancelled by the user; it ends only by webhook or the status check, so a payment already in progress at the gateway is never orphaned.
+
+### 6.6 Concurrency Cases
+
+| Race | Outcome |
+|---|---|
+| Two tabs pay the same invoice | Row lock on the invoice: the second request sees it locked and gets the same `paymentUrl` (resume) or 409. |
+| A driver settles `all` while also paying one of those invoices | Both lock the invoice rows; whichever commits second sees the invoice locked by a different Pending transaction → 409. |
+| Success webhook delivered twice | The second finds the transaction Paid → ignored. |
+| Failure webhook, then success for the same session (out of order) | Rejected → Paid (late success, money honoured). |
+| Old expired session paid after a new attempt paid the invoice | Old transaction: Expired → Refunding → Refunded. Invoice stays Paid once. |
+| Webhook and status check at the same moment | Both lock the transaction row; the second sees the new status and does nothing. |

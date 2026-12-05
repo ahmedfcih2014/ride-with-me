@@ -10,7 +10,7 @@ Each entity is read and written only by its owning backend module; other modules
 | Profile | PassengerProfile, DriverProfile |
 | Driver | Redis: `drivers:geo` (live locations), `drivers:lastseen`, `drivers:busy` ([ARCHITECTURE.md §2.3](ARCHITECTURE.md#23-driver-online-location-updates-offline)) |
 | Ride | Ride, RideOffer, RideStatusAudit, OutboxEvent, ReconciliationIssue |
-| Invoice / Payment | Invoice, PaymentTransaction, processed_event |
+| Invoice / Payment | Invoice, PaymentTransaction, invoice_payment_transaction, payment_status_audit, processed_event |
 | Realtime (shared) | Redis: `sse:buf:<userId>` per-user SSE replay buffers ([ARCHITECTURE.md §5.6](ARCHITECTURE.md#56-redis-keys-owned-by-realtime)) |
 | Promotion (shared) | Promotion |
 | Lookup (shared) | ProfileLevel, ProfileType, Country, CarType, CarMake, RideType (+ Redis cache) |
@@ -170,16 +170,44 @@ One record per inconsistency found by the reconciliation job ([ARCHITECTURE.md �
 - vat Number
 - discount Number, vat excluded, = min(`total` x `discountPercentage` / 100, `cappedDiscount`) from `Ride.promotionSnapshot`, 0 if none (always 0 for Cancellation)
 - grandTotal Number, = (total - discount) + vat
-- status ENUM [Draft (Ride before arrived), Pending, Paid]
+- status ENUM [Draft, Pending, Paid]: Draft from ride started until completed (Ride invoices only); transitions in [ARCHITECTURE.md §6.2](ARCHITECTURE.md#62-invoice)
 - paymentMethod ENUM [cash, online], copied from `Ride.paymentMethod`; always `online` for Cancellation invoices
-- paymentTransaction PaymentTransaction, nullable at default. Several invoices may share one transaction when a driver settles them together.
+- paidTransactionId ULID, nullable; the transaction that paid it (null for cash and unpaid invoices). Every attempt is linked through `invoice_payment_transaction`.
+- createdAt Datetime
+- updatedAt Datetime
+- finalizedAt Datetime, nullable; when it left Draft (amounts frozen)
+- paidAt Datetime, nullable
 
 ## PaymentTransaction
 - id ULID
 - amount Number, sum of the `grandTotal` of the linked invoice(s)
 - userId String
 - gatewayReference String
-- status ENUM [Pending, Paid, Rejected, Refunded]
+- status ENUM [Pending, Paid, Rejected, Expired, Refunding, Refunded]; transitions in [ARCHITECTURE.md §6.3](ARCHITECTURE.md#63-payment-transaction)
+- paymentUrl String, nullable; the gateway checkout link, returned again when the same attempt is resumed
+- sessionExpiresAt Datetime, nullable; created + 30 minutes
+- capturedAmount Number, nullable; amount the gateway reports as captured
+- failureReason String, nullable
+- refundAttempts Number, default 0
+- createdAt Datetime
+- updatedAt Datetime
+- completedAt Datetime, nullable; when it reached Paid, Rejected, Expired or Refunded
+
+## invoice_payment_transaction
+Links each payment attempt to the invoice(s) it covers; one row per invoice per attempt, kept for every status.
+- invoiceId ULID
+- transactionId ULID
+- Primary key (`invoiceId`, `transactionId`); index on `transactionId`
+
+## payment_status_audit
+One row per status change of an invoice or a transaction (NFR-13), written in the same MySQL transaction as the change.
+- id ULID
+- entityType ENUM [Invoice, PaymentTransaction]
+- entityId ULID
+- fromStatus String, nullable for creation
+- toStatus String
+- reason String, nullable (e.g. `webhook:success`, `status-check:expired`, `late-success`, `amount-mismatch`)
+- createdAt Datetime
 
 ## processed_event
 Inbox of event consumers ([ARCHITECTURE.md §3.5](ARCHITECTURE.md#35-consumer-rules-invoice)). Inserted in the same MySQL transaction as the event's effect, so a redelivered event is applied only once.

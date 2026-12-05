@@ -20,7 +20,7 @@ The system consists of:
 - **Admin Portal** (React JS) — manage lookups, users, admins, view rides, and financial reporting.
 - **Backend** (NestJS) — REST APIs, Server-Sent Events (SSE) for real-time updates, and Redis Streams (fed by a transactional outbox) for internal events.
 
-Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (validity dates, usage limits, targeting), multi-currency, driver payouts, a real SMS provider.
+Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (validity dates, usage limits, targeting), multi-currency, driver payouts, customer-requested refunds (only automatic refunds of over-payments, FR-INV-13), a real SMS provider.
 
 ### 1.3 Definitions & Abbreviations
 | Term | Meaning |
@@ -153,7 +153,7 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | FR-INV-2 | On ride completed, the invoice shall be finalized: `total` = `acceptedPrice` + (`extraWaitingMinute` × `extraWaitingMinutePrice`); `discount` = min(`total` × `discountPercentage` / 100, `cappedDiscount`) from the ride's `promotionSnapshot` (0 if none); `grandTotal = (total − discount) + vat`. | M |
 | FR-INV-3 | For **cash** rides, the invoice shall be marked **Paid** on ride completion. | M |
 | FR-INV-4 | For **online** rides, on completion the system shall publish an event that starts payment; invoice becomes **Pending** until a gateway result is received. Starting payment creates a gateway checkout session and pushes its payment link to the passenger (SSE). A Pending invoice blocks the passenger's next ride request (FR-RID-2) until paid. | M |
-| FR-INV-5 | A PaymentTransaction shall be recorded for each online payment attempt with gateway reference and status (Pending, Paid, Rejected, Refunded). | M |
+| FR-INV-5 | A PaymentTransaction shall be recorded for each online payment attempt with gateway reference and status (Pending, Paid, Rejected, Expired, Refunding, Refunded). Every attempt stays linked to its invoice(s). Statuses and transitions: [ARCHITECTURE.md §6](ARCHITECTURE.md#6-invoice-and-payment-transaction-state-machines). | M |
 | FR-INV-6 | On successful payment, the invoice shall be marked **Paid** and linked to the transaction. | M |
 | FR-INV-7 | Passenger shall be able to list their invoices and view details. | M |
 | FR-INV-8 | Passenger shall be able to pay unpaid invoices online, **one at a time**. | M |
@@ -161,6 +161,7 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | FR-INV-10 | On ride cancelled with a driver assigned, the system shall create a **Cancellation** invoice (`type = Cancellation`, `userId` = the cancelling user, status **Pending**, `paymentMethod = online`, no discount) for the matching cancellation fee. | M |
 | FR-INV-11 | Driver shall be able to list their Cancellation invoices and **settle** them online: one, several, or all unpaid ones in a single payment. One PaymentTransaction covers all selected invoices; on success they are all marked **Paid** atomically. | M |
 | FR-INV-12 | Unpaid Cancellation invoices shall **not** block a driver from going online, receiving requests, or submitting offers. | M |
+| FR-INV-13 | A payment session shall expire after 30 minutes; a rejected or expired attempt leaves the invoice Pending and a new attempt may be started. Asking to pay the same invoice(s) while an attempt is still open shall return the same payment link. A payment captured after its attempt was rejected or expired shall be applied if the invoices are still unpaid; money that cannot be applied (invoice already paid, or wrong amount) shall be refunded automatically, and the payer notified. Paid invoices never change again. | M |
 
 ### 3.6 Admin (ADM)
 | ID | Requirement | Role | P |
@@ -183,7 +184,7 @@ Created ──► Pending ──► WaitingDriver ──► DriverArrived ──
 | SSE | Driver arrived / ride started / ride completed | Passenger is notified |
 | SSE | No driver found in range | Passenger is notified; the ride stays Pending |
 | SSE | Offer accepted / ride cancelled | Assigned driver notified; other offering drivers told the ride is closed; the other party told of a cancellation |
-| SSE | Online payment needed / succeeded / failed | Passenger (or settling driver) receives the payment link and the result |
+| SSE | Online payment needed / succeeded / failed / refunded | Passenger (or settling driver) receives the payment link and the result |
 | Event `ride.started` | Ride started | Invoice module creates Draft invoice |
 | Event `ride.completed` | Ride completed | Invoice finalized; online payment started if paid online |
 | Event `ride.cancelled` | Ride cancelled (driver assigned) | Invoice module creates an unpaid Cancellation invoice for the cancelling user |
@@ -198,7 +199,7 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 | Store | Entities |
 |---|---|
 | MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin, OutboxEvent, ReconciliationIssue |
-| MySQL | Invoice, PaymentTransaction, processed_event |
+| MySQL | Invoice, PaymentTransaction, invoice_payment_transaction, payment_status_audit, processed_event |
 | Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, the `ride-events` stream and its dead-letter stream, per-user SSE replay buffers, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
 
 Each entity has exactly one owning backend module; see [DATA_MODEL.md](DATA_MODEL.md#ownership) and [ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership).
@@ -217,7 +218,7 @@ Rules:
 - DR-1g. `Ride.paymentMethod` (`cash` | `online`) is chosen at request time and copied to `Invoice.paymentMethod`.
 - DR-1h. `Ride.promotionSnapshot` keeps the promotion as it was at request time, so later promotion changes do not affect existing rides.
 - DR-2a. `Invoice.type` is `Ride` or `Cancellation`; `Invoice.userId` is the user who owes it. Any unpaid invoice of a passenger blocks new ride requests (FR-RID-2); a driver's unpaid invoices block nothing and are settled by the driver (FR-INV-11, FR-INV-12).
-- DR-2b. A PaymentTransaction may be linked to several invoices (driver settlement); its `amount` equals the sum of their `grandTotal`.
+- DR-2b. A PaymentTransaction may be linked to several invoices (driver settlement), and an invoice to several transactions (one per attempt), through `invoice_payment_transaction`; the transaction's `amount` equals the sum of its invoices' `grandTotal`. `Invoice.paidTransactionId` names the one that paid it.
 - DR-3. Monetary values: `total` and `discount` exclude VAT; `grandTotal = (total − discount) + vat`.
 
 ---
@@ -258,7 +259,7 @@ Rules:
 | NFR-10 | Reliability | SSE clients shall reconnect automatically. Events missed during a short disconnect (up to 10 minutes) shall be replayed in order from the last received event ID (`Last-Event-ID`); otherwise the server tells the client to reload its current state via REST. SSE shall work across several backend instances without sticky sessions ([ARCHITECTURE.md §5](ARCHITECTURE.md#5-real-time-delivery-sse-at-scale)). |
 | NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Auth (token guards), Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules). |
 | NFR-12 | Usability | Apps shall be responsive and usable on mobile browsers. |
-| NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and payment status changes shall be timestamped. |
+| NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and invoice / payment transaction status changes (via `payment_status_audit`) shall be timestamped. |
 | NFR-14 | Reliability | Domain events shall be delivered at least once: written in the same database transaction as the change that raises them (outbox), kept in the stream until the consumer acknowledges them after committing its effects, retried on failure, and moved to a dead-letter stream after repeated failures ([ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees)). |
 | NFR-15 | Reliability | A scheduled reconciliation job shall check that rides (MongoDB), invoices (MySQL) and the driver busy set (Redis) agree: every completed ride has one finalized Ride invoice, every cancelled ride with a driver has one Cancellation invoice, and only drivers on an active ride are busy. Missing invoices and busy-set mismatches shall be repaired automatically (by republishing the ride event, or releasing / marking the driver); value mismatches and orphan invoices shall only be reported. Unresolved issues shall raise an alert ([ARCHITECTURE.md §4](ARCHITECTURE.md#4-cross-store-consistency)). |
 

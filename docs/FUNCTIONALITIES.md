@@ -6,7 +6,7 @@ Served by the shared **Realtime** sub-module; other modules push through it (see
 3. On passenger accept an offer, notify the assigned driver and close the ride for the other offering drivers
 4. On driver arrived to pickup or start/complete the ride notify passenger
 5. On ride cancelled, notify the other party
-6. On online payment needed/succeeded/failed, notify the payer (payment link + result)
+6. On online payment needed/succeeded/failed/refunded, notify the payer (payment link + result)
 
 # Events (outbox + Redis Streams)
 All published by **Ride**, consumed by **Invoice**, delivered at least once and handled idempotently. Catalog: [ARCHITECTURE.md §3](ARCHITECTURE.md#3-event-catalog-and-delivery-guarantees).
@@ -58,7 +58,7 @@ Grouped by the backend module that serves them.
     - Go offline
 7. Invoices (Payment)
     - My Invoices (list & details)
-    - Pay invoice online if there any one not paid, one by one
+    - Pay invoice online if there any one not paid, one by one (asking again for the same invoice resumes the open payment link)
     - Driver: my cancellation invoices (list & details)
     - Driver: settle invoice(s) online: one, several or all unpaid in a single payment (unpaid invoices never block the driver)
     - Payment gateway webhook
