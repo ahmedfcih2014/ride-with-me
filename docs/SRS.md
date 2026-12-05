@@ -41,11 +41,12 @@ Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (val
 ```
  Passenger App ─┐                         ┌── MongoDB  (documents: users, profiles, rides, lookups)
  Driver App    ─┼── REST + SSE ── NestJS ─┼── MySQL    (tables: invoices, payment transactions)
- Admin Portal  ─┘                         ├── Redis    (cache + event stream + driver GEO)
+ Admin Portal  ─┘   (api + worker roles)  ├── Redis    (cache + event stream + driver GEO)
                                           ├── Google Maps (geo, distance, maps)
                                           ├── Payment Gateway (online payments)
                                           └── SMS Gateway (OTP; fake/log-only in v1)
 ```
+- **NestJS** is one modular-monolith application deployed in two roles: **api** (REST, SSE, payment webhook) and **worker** (event relay and consumer, background jobs). Containers and instance counts: [ARCHITECTURE.md §7](ARCHITECTURE.md#7-system-context-and-containers).
 - **MongoDB** stores schemaless/document entities.
 - **MySQL** stores financial entities that require ACID guarantees.
 - **Redis** provides read-through caching for lookups and the event stream between modules.

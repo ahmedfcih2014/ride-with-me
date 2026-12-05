@@ -2,15 +2,15 @@
 
 | Item | Value |
 |---|---|
-| Version | 0.7 (Draft) |
+| Version | 0.8 (Draft) |
 | Related | [SRS.md](SRS.md), [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md) |
-| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. §4 Cross-store consistency and reconciliation. §5 Real-time delivery (SSE) at scale. §6 Invoice and payment transaction state machines. Other views (containers, deployment) will be added in later sections. |
+| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. §4 Cross-store consistency and reconciliation. §5 Real-time delivery (SSE) at scale. §6 Invoice and payment transaction state machines. §7 System context and containers (**start here** for the big picture). The deployment view will be added in a later section. |
 
 ---
 
 ## 1. Backend Modules
 
-The backend is a set of NestJS modules. Each module **owns** its data and is the only one that reads or writes it. Other modules reach that data in only two ways:
+The backend is one NestJS application (a modular monolith, run as `api` and `worker` roles: §7) made of NestJS modules. Each module **owns** its data and is the only one that reads or writes it. Other modules reach that data in only two ways:
 
 1. **Exported service method**: a synchronous, in-process call to a service the owning module exports (for queries, checks, and anything that must be atomic with the caller's request).
 2. **Event**: the owning module publishes a domain event; interested modules subscribe (for side effects that may happen later, such as creating invoices).
@@ -552,8 +552,8 @@ flowchart LR
 ```
 
 1. **Write.** Ride performs the status change, the `RideStatusAudit` insert and the `OutboxEvent` insert in one Mongo transaction (replica set, already required by §2.2). SSE pushes and `release(driverId)` happen only after the commit.
-2. **Relay.** A background worker inside Ride reads `OutboxEvent` documents with `publishedAt = null` in `_id` order (batch of 100, every 200 ms), `XADD`s each one to `ride-events`, then sets `publishedAt`. Only one relay runs at a time across instances: it holds the Redis lock `outbox:relay:lock` (`SET NX PX 10000`, renewed every 3 s); another instance takes over if the lock expires. A crash between `XADD` and setting `publishedAt` publishes the event twice; consumers drop the duplicate by `eventId`.
-3. **Consume.** Each backend instance runs one consumer in the group `invoice` (consumer name `invoice-<host>-<pid>`), reading with `XREADGROUP ... BLOCK 5000 COUNT 10`. The handler runs the event's effects with an inbox insert in one MySQL transaction (§3.4), then `XACK`s. Nothing is acknowledged before the commit.
+2. **Relay.** A background job of Ride, running in the **worker** role (§7), reads `OutboxEvent` documents with `publishedAt = null` in `_id` order (batch of 100, every 200 ms), `XADD`s each one to `ride-events`, then sets `publishedAt`. Only one relay runs at a time across instances: it holds the Redis lock `outbox:relay:lock` (`SET NX PX 10000`, renewed every 3 s); another instance takes over if the lock expires. A crash between `XADD` and setting `publishedAt` publishes the event twice; consumers drop the duplicate by `eventId`.
+3. **Consume.** Each **worker** instance (§7) runs one consumer in the group `invoice` (consumer name `invoice-<host>-<pid>`), reading with `XREADGROUP ... BLOCK 5000 COUNT 10`. The handler runs the event's effects with an inbox insert in one MySQL transaction (§3.4), then `XACK`s. Nothing is acknowledged before the commit.
 4. **Retry.** A failed handler does not `XACK`, so the entry stays in the group's pending list. Every 15 s each consumer runs `XAUTOCLAIM` for entries idle for more than 30 s and retries them. Once an entry has been delivered **10 times** (about 5 minutes), it is copied to `ride-events.dlq` with the last error, acknowledged on the main stream, logged at error level and counted in a metric (A15). A payload that fails schema validation goes to the DLQ at once, without retries.
 5. **Replay.** An operator command re-adds DLQ entries to `ride-events` unchanged (same `eventId`), which is safe because handlers are idempotent.
 
@@ -707,7 +707,7 @@ flowchart TD
     REP -- no --> ESC["Status Escalated, error log, alert"]
 ```
 
-- **Owner: Ride.** The job needs ride data, and the only allowed repair for invoices is a ride event, which only Ride may publish. It reads Invoice and Driver through new **read-only** exported methods (§4.5), in the same directions Ride already calls them, so no dependency cycle is added (§1.4). Invoice still never calls Ride.
+- **Owner: Ride**, running in the **worker** role (§7). The job needs ride data, and the only allowed repair for invoices is a ride event, which only Ride may publish. It reads Invoice and Driver through new **read-only** exported methods (§4.5), in the same directions Ride already calls them, so no dependency cycle is added (§1.4). Invoice still never calls Ride.
 - **Schedule:** every 15 minutes over closed rides in `[now − 24 h, now − 10 min]`, and a nightly full pass over the last 30 days. The 10-minute grace is longer than the full retry period of an event (about 5 minutes, §3.2), so the job does not race normal delivery. Only one instance runs it, holding the Redis lock `reconcile:lock`. Batches of 500 rides.
 - **Finding closed rides** uses `RideStatusAudit` (`toStatus` in `Completed`, `Cancelled`, by `createdAt`), so no new field is needed on Ride. Index: `RideStatusAudit (toStatus, createdAt)`.
 - **Republish** builds the event from the Ride document and its audit with the **same builder** the normal path uses, writes it to the outbox with a new `eventId`, and lets the relay deliver it. The new `eventId` is safe because Invoice also dedupes on `(rideId, type)` (§3.5). This also repairs a missing payment session, since a duplicate `ride.completed` still runs step 2. For `ride.cancelled`, the canceller comes from the `Cancelled` audit record (`actor`, `actorId` = Users ID) and `fee` from `rideTypeSnapshot`.
@@ -739,7 +739,7 @@ Metrics (A15): issues opened, repaired and escalated per check; job duration; ri
 
 ## 5. Real-Time Delivery (SSE) at Scale
 
-How the **Realtime** sub-module delivers SSE when the backend runs on more than one instance (Report 2 A6). Each SSE connection lives on one instance, but the push (`pushToUser`) can come from any instance.
+How the **Realtime** sub-module delivers SSE when the backend runs on more than one instance (Report 2 A6). Each SSE connection lives on one **api** instance (§7), but the push (`pushToUser`) can come from any api or worker instance.
 
 ### 5.1 Decisions
 
@@ -969,3 +969,106 @@ Since a session lives at most 30 minutes (plus the 5-minute check), an abandoned
 | Failure webhook, then success for the same session (out of order) | Rejected → Paid (late success, money honoured). |
 | Old expired session paid after a new attempt paid the invoice | Old transaction: Expired → Refunding → Refunded. Invoice stays Paid once. |
 | Webhook and status check at the same moment | Both lock the transaction row; the second sees the new status and does nothing. |
+
+---
+
+## 7. System Context and Containers
+
+The runtime shape of the system (C4 levels 1 and 2, Report 2 A1). Read this first for the big picture; §1 zooms into the backend modules.
+
+### 7.1 System Context (C4 level 1)
+
+```mermaid
+flowchart TB
+    PAS(["Passenger<br/>(mobile browser)"])
+    DRVU(["Driver<br/>(mobile browser)"])
+    ADMU(["Admin: Manager, Content, Accountant"])
+
+    SYS["Ride With Me<br/>Matches passengers with nearby drivers,<br/>runs rides, invoices and collects payment"]
+
+    MAPS["Google Maps Platform<br/>maps, geocoding, route distance"]
+    PSP["Payment provider<br/>checkout, webhooks, refunds"]
+    SMS["SMS provider<br/>OTP delivery (fake in v1)"]
+
+    PAS -- "requests rides, accepts offers, pays" --> SYS
+    DRVU -- "goes online, shares location, offers, runs rides" --> SYS
+    ADMU -- "manages lookups, users, promotions; reports" --> SYS
+    SYS -- "route distance" --> MAPS
+    PAS & DRVU -.->|"map tiles, place search (browser SDK)"| MAPS
+    SYS -- "create session, status, refund" --> PSP
+    PSP -- "payment result webhook" --> SYS
+    PAS & DRVU -.->|"pays on provider checkout page"| PSP
+    SYS -- "send OTP" --> SMS
+```
+
+### 7.2 Containers (C4 level 2)
+
+```mermaid
+flowchart TB
+    subgraph Clients["Browsers"]
+        PA["Passenger App<br/>React SPA"]
+        DA["Driver App<br/>React SPA"]
+        AP["Admin Portal<br/>React SPA"]
+    end
+
+    STATIC["Static hosting / CDN<br/>serves the 3 SPA builds"]
+    LB["Load balancer / reverse proxy<br/>TLS, HTTP/2, no buffering on SSE"]
+
+    subgraph Backend["Backend: one NestJS image, two roles"]
+        API["api role, 2+ instances<br/>REST, SSE streams, payment webhook<br/>all controllers of §1"]
+        WRK["worker role, 2 instances<br/>outbox relay, invoice consumer,<br/>reconciliation, periodic jobs"]
+    end
+
+    MONGO[("MongoDB replica set<br/>users, profiles, rides, offers,<br/>audit, outbox, lookups")]
+    MYSQL[("MySQL<br/>invoices, transactions,<br/>links, audit, inbox")]
+    REDIS[("Redis (AOF)<br/>cache, driver GEO and sets, OTP,<br/>ride-events stream, SSE buffers and channels, locks")]
+
+    MAPS["Google Maps"]
+    PSP["Payment provider"]
+    SMS["SMS provider<br/>(v1: log only)"]
+
+    PA & DA & AP -- "HTTPS: load app" --> STATIC
+    PA & DA & AP -- "HTTPS JSON + SSE" --> LB
+    PSP -- "HTTPS webhook" --> LB
+    LB --> API
+    API --> MONGO & MYSQL & REDIS
+    WRK --> MONGO & MYSQL & REDIS
+    API -- "route distance" --> MAPS
+    API -- "create session, verify" --> PSP
+    WRK -- "create session, status, refund" --> PSP
+    API -- "OTP" --> SMS
+```
+
+| Container | Technology | Responsibilities | Instances (v1) |
+|---|---|---|---|
+| Passenger App, Driver App, Admin Portal | React SPAs, static builds | UI. Talk to the backend only through REST and SSE (§5); load Google Maps with a browser key restricted to their origins. | Static files; no server. |
+| Static hosting / CDN | Any static host (CDN or nginx) | Serves the three builds on their own origins: `passenger.<domain>`, `driver.<domain>`, `admin.<domain>`. | Managed. |
+| Load balancer / reverse proxy | Cloud LB or nginx | TLS, HTTP/2, routes `api.<domain>` to **api** instances with no stickiness; SSE settings from §5.3; optional IP allow-list for the payment webhook path. | Managed / 2. |
+| **api** | NestJS, `APP_ROLE=api` | Every HTTP controller: REST for all modules, `GET /realtime/stream` (SSE), `POST /payments/webhook`. Synchronous work only: requests, accept, status changes (with outbox writes), pushes to Realtime, OTP sending. | **2 or more**, stateless except open SSE streams; scale on CPU and open streams. |
+| **worker** | NestJS, `APP_ROLE=worker` | No public HTTP (health endpoint only). Outbox relay (§3.2), `invoice` consumer group (§3.5), reconciliation (§4.3), payment job: status check and refund retries (§6.4), stale-driver cleanup (§2.3). | **2**: lock-protected jobs run on one at a time and fail over; both consume `ride-events`. |
+| MongoDB | Replica set, 3 members | Ride-side and identity data; replica set required for multi-document transactions (§2.2, §3.2). | 3 nodes. |
+| MySQL | InnoDB | Financial data (NFR-8). | 1 primary (+ replica for reports later). |
+| Redis | Single primary, AOF `everysec`, `volatile-lru` | Cache, driver live state, OTP, event stream, SSE buffers and fan-out, locks (§3.6, §5.6). | 1 (+ replica / Sentinel in A12). |
+
+### 7.3 Decisions
+
+| Question | Decision | Why |
+|---|---|---|
+| One app or several services? | **Modular monolith**: one NestJS codebase and image, with the module boundaries of §1 (own data, exported methods or events only, no cycles). | One team, one release; accept, reserve and status changes need in-process calls and shared transactions with tight latency (NFR-1, NFR-2). The boundaries keep extraction possible later: **Invoice** is the first candidate, since it already talks to the rest only through events and two read methods. |
+| Separate worker? | **Yes, same image, `worker` role.** Each module registers its controllers only in `api` and its consumers and schedulers only in `worker` (e.g. `AppModule.forRole(process.env.APP_ROLE)`). | Background work (relay polling, retries, reconciliation batches) does not compete with request latency or SSE; the two roles scale and restart independently; an API deploy does not pause event handling. |
+| How many instances? | api ≥ 2, worker 2. | No single point of failure; rolling deploys without downtime (SSE clients resume, §5.3). Jobs that must run once take a Redis lock (`outbox:relay:lock`, `reconcile:lock`, `payments:job:lock`, `drivers:stale:lock`). |
+| Where does the payment webhook sit? | Public endpoint `POST /payments/webhook` on **api**, behind the LB; handled by Invoice (§6.4). | The provider needs a stable public URL. Authentication is the signature check, not a token; the handler is short (verify, lock, update) and idempotent. |
+| Where does the SMS gateway sit? | Outbound adapter in **api**, called by Identity during the OTP request (§2.6). | The OTP must go out while the user waits; v1's fake gateway only logs. If a real provider proves slow, the send can move to the worker behind the same `SmsGateway` interface. |
+| Where do Google Maps calls happen? | Server: `routeDistanceMiles` in **api** (ride request). Browser: map tiles and place search from the SPAs. | Two separate keys: a server key kept secret, a browser key restricted by origin. |
+| Who pushes SSE from the worker? | Worker modules call `pushToUser` like api modules do (e.g. `payment.required` from the invoice consumer). | Pushes go through Redis (§5.2), so the pushing process does not need to hold the connection. |
+
+### 7.4 Main Paths Through the Containers
+
+| Path | Containers |
+|---|---|
+| Ride request → drivers notified | Passenger App → LB → api (Mongo write, Redis GEO search, Redis push) → api instance holding each driver's stream → Driver App. |
+| Ride completed → payment link | Driver App → LB → api (Mongo: status + outbox) → worker relay → Redis stream → worker consumer (MySQL, payment provider) → Redis push → api → Passenger App. |
+| Payment result | Payment provider → LB → api webhook (MySQL) → Redis push → api → payer's app. |
+| Forget password | App → LB → api (Redis OTP) → SMS provider (log in v1). |
+
+Environments, networks, CI/CD and how each store is provisioned belong to the deployment view (A12).
