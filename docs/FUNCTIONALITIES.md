@@ -63,7 +63,7 @@ Grouped by the backend module that serves them.
     - Driver: settle invoice(s) online: one, several or all unpaid in a single payment (unpaid invoices never block the driver)
     - Payment gateway webhook
 8. Realtime
-    - Subscribe to SSE
+    - Subscribe to SSE (resume with `Last-Event-ID`; see [ARCHITECTURE.md §5](ARCHITECTURE.md#5-real-time-delivery-sse-at-scale))
 
 Hints [business rules/logic]:
 - Nearest driver (Driver module: Redis GEO + last-seen + busy set)

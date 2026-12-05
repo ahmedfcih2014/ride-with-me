@@ -199,7 +199,7 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 |---|---|
 | MongoDB | ProfileLevel, ProfileType, Country, CarType, CarMake, Users, PassengerProfile, DriverProfile, RideType, Promotion, Ride, RideOffer, RideStatusAudit, Admin, OutboxEvent, ReconciliationIssue |
 | MySQL | Invoice, PaymentTransaction, processed_event |
-| Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, the `ride-events` stream and its dead-letter stream, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
+| Redis | Cached lookups, driver live locations (geo index), driver last-seen and busy sets, the `ride-events` stream and its dead-letter stream, per-user SSE replay buffers, forget-password OTPs, OTP rate counters and reset tokens (TTL) |
 
 Each entity has exactly one owning backend module; see [DATA_MODEL.md](DATA_MODEL.md#ownership) and [ARCHITECTURE.md §1.2](ARCHITECTURE.md#12-module-ownership).
 
@@ -255,7 +255,7 @@ Rules:
 | NFR-7 | Security | No card data is stored; payments go through the gateway only. |
 | NFR-8 | Reliability | Financial operations (invoice, payment transaction) shall be ACID (MySQL). |
 | NFR-9 | Reliability | Event handlers shall be idempotent (e.g. a ride never gets two invoices). |
-| NFR-10 | Reliability | SSE clients shall reconnect automatically and fetch current state via REST. |
+| NFR-10 | Reliability | SSE clients shall reconnect automatically. Events missed during a short disconnect (up to 10 minutes) shall be replayed in order from the last received event ID (`Last-Event-ID`); otherwise the server tells the client to reload its current state via REST. SSE shall work across several backend instances without sticky sessions ([ARCHITECTURE.md §5](ARCHITECTURE.md#5-real-time-delivery-sse-at-scale)). |
 | NFR-11 | Maintainability | Backend organized into NestJS modules: Identity (users, admin accounts, OTP), Profile, Driver (live location, busy set), Ride (incl. RideOffer, RideStatusAudit), Invoice/Payment (incl. driver settlement), Admin (admin endpoints only, owns no data), Gateways (SMS, payment, maps adapters), and the shared sub-modules Auth (token guards), Promotion, Lookup and Realtime (SSE). Modules communicate only through exported service methods or events, with no dependency cycles; Ride affects invoices only through events. Ownership and interfaces: [ARCHITECTURE.md §1](ARCHITECTURE.md#1-backend-modules). |
 | NFR-12 | Usability | Apps shall be responsive and usable on mobile browsers. |
 | NFR-13 | Auditability | Ride status changes (via `RideStatusAudit`) and payment status changes shall be timestamped. |

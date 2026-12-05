@@ -11,6 +11,7 @@ Each entity is read and written only by its owning backend module; other modules
 | Driver | Redis: `drivers:geo` (live locations), `drivers:lastseen`, `drivers:busy` ([ARCHITECTURE.md §2.3](ARCHITECTURE.md#23-driver-online-location-updates-offline)) |
 | Ride | Ride, RideOffer, RideStatusAudit, OutboxEvent, ReconciliationIssue |
 | Invoice / Payment | Invoice, PaymentTransaction, processed_event |
+| Realtime (shared) | Redis: `sse:buf:<userId>` per-user SSE replay buffers ([ARCHITECTURE.md §5.6](ARCHITECTURE.md#56-redis-keys-owned-by-realtime)) |
 | Promotion (shared) | Promotion |
 | Lookup (shared) | ProfileLevel, ProfileType, Country, CarType, CarMake, RideType (+ Redis cache) |
 

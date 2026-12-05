@@ -2,9 +2,9 @@
 
 | Item | Value |
 |---|---|
-| Version | 0.5 (Draft) |
+| Version | 0.6 (Draft) |
 | Related | [SRS.md](SRS.md), [DATA_MODEL.md](DATA_MODEL.md), [FUNCTIONALITIES.md](FUNCTIONALITIES.md), [TECH_STACK.md](TECH_STACK.md) |
-| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. §4 Cross-store consistency and reconciliation. Other views (containers, deployment) will be added in later sections. |
+| Covers | §1 Backend modules and ownership. §2 Main flows (sequence diagrams). §3 Event catalog and delivery guarantees. §4 Cross-store consistency and reconciliation. §5 Real-time delivery (SSE) at scale. Other views (containers, deployment) will be added in later sections. |
 
 ---
 
@@ -78,7 +78,7 @@ Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream
 | **Auth** (shared sub-module) | None (signing keys from config) | Signs and verifies access tokens; `AuthGuard` (valid token) and `RolesGuard` (admin roles, profile type) used by every controller (NFR-4, FR-ADM-7). The token carries `userId`, `profileType`, `profileId` (or `adminId`, `role`). It reads no module data. Token lifetime, refresh and revocation of blocked users' tokens are Report 2 A9. |
 | **Promotion** (shared sub-module) | `Promotion` (Mongo) | CRUD service used by Admin (FR-ADM-9). Lookup by code used by Ride at request time to validate the code and build `promotionSnapshot` (FR-RID-1, DR-1h). No controllers of its own. |
 | **Lookup** (shared sub-module) | `Country`, `CarType`, `CarMake`, `RideType`, `ProfileType`, `ProfileLevel` (Mongo) + Redis cache | CRUD service used by Admin; read-through cached reads used by every module (FR-ADM-1, 2, NFR-3). Public read endpoints (countries, ride types, car types, car makes) are served by this sub-module; write endpoints only through Admin. |
-| **Realtime / SSE** (shared sub-module) | SSE connections | SSE subscribe endpoint; holds client streams and exports `pushToUser(userId, event)`. Ride and Invoice push through it (FR-DRV-4, FR-RID-5, 7, payment status). Scaling is Report 2 A6. |
+| **Realtime / SSE** (shared sub-module) | SSE connections; Redis: per-user event buffers `sse:buf:*`, channels `sse:notify:*` | SSE subscribe endpoint with `Last-Event-ID` resume; holds client streams and exports `pushToUser(userId, type, data)` and `pushToUsers(...)`. Ride and Invoice push through it (FR-DRV-4, FR-RID-5, 7, payment status). Cross-instance delivery, reconnect and the SSE event catalog: §5. |
 | **Gateways** | None (adapters only) | Outbound adapters to third parties, each behind an interface so it can be swapped: **SmsGateway** `send(mobile, message)`, v1 binds the fake implementation that writes to the log (FR-IDN-6); **PaymentGateway** `createSession`, `verifyWebhook` (FR-INV-4…6); **MapsGateway** `routeDistanceMiles` (`distanceMile`). The payment webhook endpoint is handled by Invoice, which uses PaymentGateway to verify it. |
 
 ### 1.3 Cross-Module Interfaces
@@ -96,7 +96,7 @@ Solid arrow = exported service call. Dotted arrow = event (outbox + Redis Stream
 | Ride | Driver | `release(driverId)` | On ride completed or cancelled after assignment: remove the driver from the busy set. |
 | Ride | Invoice | `getInvoiceStates(rideIds)`, `listInvoices(from, to)` | Reconciliation checks C1–C5, read-only (§4). |
 | Ride | Driver | `listBusy()`, `markBusy(driverId)` | Reconciliation check C6 (§4). |
-| Ride, Invoice | Realtime | `pushToUser(userId, event)` | SSE notifications (FR-DRV-4, FR-RID-5, 7, payment status). |
+| Ride, Invoice | Realtime | `pushToUser(userId, type, data)`, `pushToUsers(userIds, type, data)` | SSE notifications (FR-DRV-4, FR-RID-5, 7, payment status), delivered to whichever instance holds the connection (§5). |
 | Identity | Auth | `signToken(claims)` | Login and admin login (FR-IDN-4, 8). |
 | Identity | Gateways (SmsGateway) | `send(mobile, message)` | Deliver the OTP (FR-IDN-6). |
 | Identity | Profile | `createForUser(user, profileType)` | Profile with default level on register (FR-IDN-7). |
@@ -139,7 +139,7 @@ Sequence diagrams for the main flows (Report 2 A3). Participants are the backend
 Conventions used in every flow:
 - **Status change** = a conditional update on the expected current status (`update Ride where _id = :id and status = <from>`) plus a `RideStatusAudit` insert. If no document matched, the transition is rejected with 409. This is how a status change racing a cancel, or two accepts, is resolved: the first write wins.
 - **Event bus** = Ride writes the event to its outbox **in the same Mongo transaction** as the status change and audit; a relay publishes it to the Redis Stream `ride-events`; Invoice consumes it in group `invoice` (§3). Delivery is at-least-once; consumers are idempotent (NFR-9) by `eventId` and by the unique key `(rideId, type)`.
-- **SSE events** used below: `ride.requested`, `ride.offer`, `ride.no_drivers`, `ride.assigned`, `ride.closed`, `ride.driver_arrived`, `ride.started`, `ride.completed`, `ride.cancelled`, `payment.required`, `payment.succeeded`, `payment.failed`.
+- **SSE events** used below: `ride.requested`, `ride.offer`, `ride.no_drivers`, `ride.assigned`, `ride.closed`, `ride.driver_arrived`, `ride.started`, `ride.completed`, `ride.cancelled`, `payment.required`, `payment.succeeded`, `payment.failed`. Payloads and delivery: §5.
 - Endpoint paths are working names; the contracts are defined in the OpenAPI spec (A14).
 
 ### 2.1 Request a Ride and Notify Nearest Drivers
@@ -492,7 +492,7 @@ sequenceDiagram
 
 ## 3. Event Catalog and Delivery Guarantees
 
-Domain events between backend modules (Report 2 A4). SSE pushes to clients are **not** domain events; they are covered in §2 and by SSE scaling (A6).
+Domain events between backend modules (Report 2 A4). SSE pushes to clients are **not** domain events; they are covered in §2 and §5.
 
 ### 3.1 Decision: Transactional Outbox + Redis Streams
 
@@ -722,3 +722,125 @@ Exported methods added for the job (all called by Ride):
 `ReconciliationIssue` (Mongo, owned by Ride) keeps one record per open issue, so attempts can be counted and the two-run rule of §4.4 applied: fields in [DATA_MODEL.md](DATA_MODEL.md#reconciliationissue).
 
 Metrics (A15): issues opened, repaired and escalated per check; job duration; rides checked per run. Any `Escalated` issue raises an alert.
+
+---
+
+## 5. Real-Time Delivery (SSE) at Scale
+
+How the **Realtime** sub-module delivers SSE when the backend runs on more than one instance (Report 2 A6). Each SSE connection lives on one instance, but the push (`pushToUser`) can come from any instance.
+
+### 5.1 Decisions
+
+| Concern | Decision | Why |
+|---|---|---|
+| Routing a push to the right instance | **Redis pub/sub, one channel per user** (`sse:notify:<userId>`). An instance subscribes to a user's channel while it holds at least one connection of that user, and unsubscribes when the last one closes. | Redis delivers only to instances that hold the user, so the subscription list **is** the connection registry; nothing else needs to be kept in step. No sticky sessions are needed at the load balancer. |
+| Not losing pushes, keeping their order | Every push is also appended to a short **per-user Redis Stream** (`sse:buf:<userId>`). Its entry ID is the SSE `id`. The pub/sub message is only a **poke**: the instance then reads the buffer from the last ID it sent. | Pub/sub is fire-and-forget, which is fine for a poke because the content is in the buffer. Reading by ID sends events in order with no gaps, even when pushes for one user come from different instances. |
+| Reconnect (NFR-10) | The client resumes with **`Last-Event-ID`**; the server replays from the buffer. If the buffer no longer covers that ID, the server sends **`resync`** and the client reloads its state over REST. | Short drops (mobile network, instance restart, deploy) lose nothing, which matters for ride requests that are pushed only once (FR-RID-4). Long drops fall back to REST, the source of truth. |
+| Client library | `fetch`-based SSE client (e.g. `@microsoft/fetch-event-source`) instead of the browser's `EventSource`. | `EventSource` cannot send an `Authorization` header, and putting the token in the URL leaks it into logs. The fetch client sends `Authorization: Bearer` and `Last-Event-ID`, and lets the app control retries. |
+
+Why not Redis pub/sub alone (fire-and-forget)? A driver whose connection drops for 3 s during a broadcast would never see the ride request. Why not a broker? SSE pushes are short-lived hints, not records; the database already holds the state, so a small Redis buffer is enough.
+
+### 5.2 Push and Delivery Path
+
+```mermaid
+flowchart LR
+    subgraph IA["Instance A (any module)"]
+        PUSH["pushToUser(userId, type, data)"]
+    end
+    subgraph R["Redis (Realtime keys)"]
+        BUF[["sse:buf:userId<br/>Stream, MAXLEN ~100, TTL 10 min"]]
+        CH(("sse:notify:userId<br/>pub/sub channel"))
+    end
+    subgraph IB["Instance B (holds the user's connection)"]
+        SUB["Subscriber connection<br/>(one per instance)"]
+        CONN["Local map userId → connections<br/>each with lastSentId"]
+    end
+    APP["Passenger / Driver app"]
+
+    PUSH -- "one Lua script: XADD + PEXPIRE + PUBLISH" --> BUF
+    PUSH -.-> CH
+    CH -- "poke" --> SUB
+    SUB --> CONN
+    CONN -- "XRANGE (lastSentId, +]" --> BUF
+    CONN -- "id: entryId<br/>event: type<br/>data: json" --> APP
+```
+
+1. **Push.** `pushToUser(userId, type, data)` runs one Lua script: `XADD sse:buf:<userId> MAXLEN ~ 100 * type … data …`, `PEXPIRE` 10 min, `PUBLISH sse:notify:<userId> <entryId>`. `pushToUsers(userIds, …)` pipelines the same script for a broadcast (e.g. `ride.requested` to all nearest drivers). It is called only after the caller's database commit, so a client never sees an event for a change that was rolled back.
+2. **Route.** Only instances subscribed to `sse:notify:<userId>` get the poke. `PUBLISH` returns 0 when the user has no open connection; the event still waits in the buffer for a reconnect within 10 minutes.
+3. **Deliver.** For each local connection of that user, the instance reads `XRANGE sse:buf:<userId> (lastSentId +` and writes the entries in order, then updates `lastSentId`. Pokes for one user are handled one at a time per connection, so a late poke finds nothing new and sends nothing twice.
+4. **Redis reconnect.** If the subscriber connection to Redis drops, the instance resubscribes every local user's channel and runs step 3 for every connection, so pokes lost during the drop are caught up from the buffer.
+
+Latency: one Redis round trip to push, one to read; well inside NFR-2 (2 s).
+
+### 5.3 Connection Lifecycle
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Passenger or Driver App
+    participant LB as Load balancer
+    participant RT as Realtime (any instance)
+    participant R as Redis
+    participant API as REST endpoints
+
+    C->>LB: GET /realtime/stream, Authorization: Bearer, Last-Event-ID?
+    LB->>RT: route to any instance (no stickiness)
+    RT->>RT: AuthGuard, userId from token, close oldest if user has 3 connections
+    RT->>R: SUBSCRIBE sse:notify:userId (if first local connection)
+    alt Last-Event-ID given and buffer exists and its first ID ≤ Last-Event-ID
+        RT->>R: XRANGE sse:buf:userId (Last-Event-ID +
+        RT-->>C: missed events, in order
+    else first connection, or buffer expired or trimmed past it
+        RT-->>C: event resync
+        C->>API: GET active ride, its offers, unpaid invoices
+    end
+    loop while open
+        RT-->>C: events as they are pushed
+        RT-->>C: comment ": ping" every 15 s
+    end
+    Note over C,RT: Client reconnects with Last-Event-ID if no data or ping for 45 s, on network error, or when the server closes the stream
+```
+
+- **Heartbeat:** a `: ping` comment every 15 s keeps proxies from closing idle streams; the client treats 45 s of silence as a dead connection.
+- **Limits:** at most **3** open streams per user (several tabs or devices all receive every event); a fourth closes the oldest. A per-instance connection cap (config) makes the load balancer send new streams elsewhere when an instance is full.
+- **Token expiry:** the stream is closed when the access token expires; the client reconnects with a fresh token and `Last-Event-ID`, so nothing is lost. Closing streams of a blocked user belongs to token revocation (A9).
+- **Deploys and shutdown:** on `SIGTERM` an instance stops accepting streams and closes the open ones; clients reconnect to another instance and replay from the buffer.
+- **Load balancer / proxy requirements** (configured in A12): no response buffering (`X-Accel-Buffering: no`, `Cache-Control: no-cache`), idle timeout above 60 s, HTTP/2 to clients so streams do not use up the browser's six connections per host under HTTP/1.1.
+
+### 5.4 Client Rules
+
+- **Open the stream first, then load state over REST**, so nothing that happens during the load is missed.
+- **Ride events only move forward.** The client applies a ride SSE event only if its `status` is later in the state machine (SRS §3.4.1) than the status it shows; an older one (e.g. after a REST reload) is ignored. `ride.cancelled` and `ride.closed` always win over earlier statuses.
+- **Offers** are a set keyed by `offerId`; a repeat replaces the earlier one. Offers past `expiresAt` are hidden by the client.
+- **Payment events** are keyed by `transactionId`; on `payment.succeeded` or `payment.failed` the client reloads the invoice.
+- On **`resync`**, the client drops its local state and reloads: passenger → active ride (FR-RID-10), its offers, unpaid invoices; driver → active ride and unpaid Cancellation invoices. Ride requests older than the 10-minute buffer are not restored; they are close to their offer window anyway (15 min, FR-DRV-5).
+
+### 5.5 SSE Event Catalog
+
+Wire format: `id: <buffer entry ID>`, `event: <type>`, `data: <JSON>`. Every `data` has `occurredAt`. These names share a prefix with the domain events of §3 but are a separate, client-facing contract: they travel only from Realtime to apps, never between modules.
+
+| Event | To | Pushed by | `data` |
+|---|---|---|---|
+| `ride.requested` | Nearest drivers | Ride (§2.1) | `rideId`, `pickupPoint`, `dropoffPoint`, `distanceMile`, `rideTypeName`, `minOffer` (`milePrice × distanceMile`) |
+| `ride.no_drivers` | Passenger | Ride (§2.1) | `rideId` |
+| `ride.offer` | Passenger | Ride (§2.2) | `rideId`, `offerId`, `price`, `expiresAt`, `driver` (`name`, `pictureUrl`, `carMake`, `carType`, `carManufacturerYear`) |
+| `ride.assigned` | Assigned driver | Ride (§2.2) | `rideId`, `status`, `pickupPoint`, `dropoffPoint`, `acceptedPrice`, `passenger` (`name`, `pictureUrl`) |
+| `ride.closed` | Other offering drivers, or drivers who offered on a cancelled Pending ride | Ride (§2.2, §2.5a) | `rideId` |
+| `ride.driver_arrived`, `ride.started`, `ride.completed` | Passenger | Ride (§2.4) | `rideId`, `status` |
+| `ride.cancelled` | The other party | Ride (§2.5a) | `rideId`, `status`, `cancelledByRole` |
+| `payment.required` | Payer | Invoice (§2.4) | `transactionId`, `invoiceIds`, `amount`, `paymentUrl` |
+| `payment.succeeded`, `payment.failed` | Payer | Invoice (§2.4, §2.5b) | `transactionId`, `invoiceIds` |
+| `resync` | One connection | Realtime (§5.3) | none |
+
+Only the user the event is addressed to receives it (NFR-6); payloads hold no data about other users beyond what the flow needs (no mobile numbers). The admin portal has no SSE in v1.
+
+### 5.6 Redis Keys (owned by Realtime)
+
+| Key | Type | Rule |
+|---|---|---|
+| `sse:buf:<userId>` | Stream | `MAXLEN ~ 100`, TTL 10 min from the last push. It has a TTL, so under memory pressure it may be evicted (`volatile-lru`, §3.6); the client then gets `resync`, which is safe. |
+| `sse:notify:<userId>` | Pub/sub channel | Not stored. Subscribed by each instance that holds a connection of that user. |
+
+Each instance keeps **one** dedicated Redis connection for subscriptions (a subscribed connection cannot run other commands) and uses its normal pool for `XADD` / `XRANGE`. If Redis later runs as a cluster, the channels move to sharded pub/sub (`SSUBSCRIBE` / `SPUBLISH`) with the same names.
+
+Metrics (A15): open streams per instance, pushes per type, pushes with no subscriber (`PUBLISH` returned 0), replays vs `resync`s on reconnect, push-to-write latency.
