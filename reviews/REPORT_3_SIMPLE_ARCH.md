@@ -81,3 +81,23 @@ All closed: join table (N1), timestamps (N2), checkout session + SSE link (N3), 
    4. Ride lifecycle + Invoice (draft / finalize / cancellation) + sweep.
    5. Payments with the fake gateway, then the webhook.
    6. SSE, then the three React apps, then Admin.
+
+---
+
+## 4. Resolution (2026-12-09)
+All suggested fixes were reviewed and accepted, and are applied in the docs. Where the report offered a choice, the decision is noted.
+
+| # | Status | Applied in | Decision |
+|---|---|---|---|
+| B1 | ✅ | ARCH §5.3; SRS FR-RID-9 | The passenger may cancel from `Created`, for free. |
+| B2 | ✅ | ARCH §5.3, §6.1, §9; SRS FR-ADM-10, §3.4.1; DATA_MODEL `Ride.cancelledBy`, `RideStatusAudit.actor` | `POST /admin/rides/:id/close`, with no fee. **The Draft invoice of a force-closed ride is deleted** (`Invoice.deleteDraft`, repeated by the sweep). |
+| B3 | ✅ | ARCH §6.4; SRS FR-INV-14 | `200` only after commit or for a no-op; `500` on internal error. |
+| B4 | ✅ | ARCH §4, §5.1, §7; SRS FR-DRV-5 | Offer requires online + not busy; accept and offline withdraw the driver's open offers (`ride.offer_withdrawn`). |
+| B5 | ✅ | ARCH §6.3 | `409 PAYMENT_STARTING` under 60 s; `createSession` timeout 30 s. |
+| B6 | ✅ | ARCH §5.2, §5.3; DATA_MODEL `Ride.invoiceSynced` + partial index | No time window. |
+| B7 | ✅ | ARCH §10; DATA_MODEL; SRS FR-ADM-1, FR-ADM-6 | Startup seed (first Manager from env, default ProfileLevel). **ProfileType is a fixed enum.** Lookups are soft-deleted. |
+| B8 | ✅ | ARCH §6.1; DATA_MODEL; SRS DR-14 | **`Number` + one rounding rule** (`round2` / `ceil2` in integer cents), not `Decimal128`. |
+| Minor | ✅ | ARCH §5.2, §5.3, §8, §9; SRS NFR-4, FR-ADM-3, FR-ADM-5, FR-IDN-1/2 | `grandTotal` in the complete response; block removes driver from GEO; "refund owed" report filter; register in one transaction + mobile normalisation; no fee for a vanished driver; NFR-4 public endpoints. |
+| A13 | ✅ | DATA_MODEL | Mermaid `erDiagram` added. |
+
+Implementation can start (§3 step 2).
