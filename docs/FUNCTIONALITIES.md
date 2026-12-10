@@ -13,8 +13,8 @@ No message bus: Ride calls Invoice right after its own database commit. Every ca
 
 1. On ride started -> draft invoice
 2. On ride completed -> finalize invoice (cash: Paid), start payment if ride paid online
-3. On ride cancelled after driver assigned -> unpaid cancellation invoice for whoever cancelled (none if the passenger cancels and the driver was not seen in the last 60 s)
-4. On ride closed by an admin after start -> delete the draft invoice
+3. On ride cancelled after driver assigned -> unpaid cancellation invoice for whoever cancelled (none if the passenger cancels and the driver was not seen in the last 60 s; on a passenger no-show the driver cancels for free and the passenger pays)
+4. On ride closed by an admin after start -> void the ride invoice (never deleted, so a late draft cannot block the passenger)
 
 # APIs
 Full list with paths: [Architecture §9](ARCHITECTURE.md#9-api-endpoints).
@@ -26,7 +26,7 @@ Full list with paths: [Architecture §9](ARCHITECTURE.md#9-api-endpoints).
         1. Passengers
         2. Drivers
     - Ride management (view + close a stuck ride, no fee)
-    - CRUD for admins (the first Manager comes from the startup seed)
+    - CRUD for admins (the first Manager comes from the startup seed; the last Manager cannot be deleted or demoted; rights follow the stored role at once)
     - Upgrade/downgrade profile level (Manager, Accountant)
     - CRUD for promotions (Manager, Accountant)
 2. Account
@@ -81,6 +81,9 @@ Hints [business rules/logic]:
 - Accept an offer
     1. Offer not expired, ride still pending, driver still online and not on another active ride
     2. The driver's open offers on other rides are withdrawn
+- Cancel fee
+    1. No driver assigned -> no fee
+    2. Driver assigned -> the canceller pays, except: passenger cancels and the driver was not seen in 60 s -> no fee; driver cancels in DriverArrived after waitingMinutesIncluded (no-show) -> the passenger pays
 - Money
     1. Always 2 decimals; computed values are rounded (minimum offer rounded up)
 - Invoice for cash ride should be completed on complete the ride

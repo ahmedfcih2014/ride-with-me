@@ -98,8 +98,8 @@ Why there is no separate Driver module: driver availability and rides need each 
 ### 2.1 Calls between modules
 | Caller → Provider | Method | Used for |
 |---|---|---|
-| Ride → Invoice | `hasUnpaidInvoices(profileId)` | FR-RID-2 (counts `Draft` and `Pending`). |
-| Ride → Invoice | `createDraft(ride)`, `finalize(ride)`, `createCancellation(ride)`, `deleteDraft(rideId)` | After the Mongo commit (§5). All idempotent. |
+| Ride → Invoice | `hasUnpaidInvoices(profileId)` | FR-RID-2 (counts `Draft` and `Pending`; never `Void`). |
+| Ride → Invoice | `createDraft(ride)`, `finalize(ride)`, `createCancellation(ride)`, `voidDraft(ride)` | After the Mongo commit (§5). All idempotent. |
 | Ride → Invoice | `startPayment(profileId, invoiceIds)` | First payment attempt of an online ride (§6). |
 | Ride → Account | `getDriverCard(profileId)`, `getPassengerCard(profileId)`, `setAvailability(profileId, bool)` | SSE payloads; the `availableForRides` flag. |
 | Ride → Promotion / Lookup / Maps | `findByCode`, `getRideType`, `routeDistanceMiles` | Ride request. |
@@ -121,7 +121,7 @@ Why there is no separate Driver module: driver availability and rides need each 
 | Stale drivers removed **lazily during search** | No cleanup job needed. | Periodic cleanup job. |
 | SSE **in memory**; on reconnect the client **reloads state over REST** | One instance means one place to look; REST is the truth. | Redis pub/sub fan-out + per-user replay buffer + `Last-Event-ID`. |
 | Expired payment attempts are **resolved lazily** when the user pays again | No payment job; the invoice stays Pending and blocks the passenger, so the user always comes back through this path. | Periodic status-check and refund-retry job. |
-| Short in-memory cache of `isActive` in the auth guard | A blocked user is locked out within 60 s; no token revocation store needed. | — (left open there) |
+| Short in-memory cache of `isActive` (app guard) and of the admin record (admin guard) | A blocked user is locked out within 60 s; a deleted or demoted admin loses their rights at once (the entry is evicted on change). No token revocation store needed. | — (left open there) |
 | Keep: Mongo/MySQL split, SSE, snapshots, ULIDs, `lat/lng` as String, offer TTL, cancellation fee as an invoice, no ride timeout | Already decided in the SRS; still simple. | Same, with ADRs. |
 
 ---
@@ -248,13 +248,18 @@ sequenceDiagram
 **Cancel** `POST /rides/:id/cancel`:
 - A passenger may cancel from `Created`, `Pending`, `WaitingDriver` or `DriverArrived`. Cancelling from `Created` is free, as from `Pending`. This way a ride left in `Created` by a failure during the request never locks the passenger out.
 - A driver may cancel only the ride assigned to them, from `WaitingDriver` or `DriverArrived`.
-- One transaction: `Cancelled`, `active = false`, `closedAt`, `cancelledBy`, `invoiceSynced` + audit.
-- If a driver was assigned → `Invoice.createCancellation(ride)` for the canceller (`invoiceSynced = false`), and push `ride.cancelled` to the other party. If the ride was `Pending` → push `ride.closed` to the notified drivers.
-- **No fee for a vanished driver.** A passenger who cancels in `WaitingDriver` or `DriverArrived` pays no fee if the driver was not seen in the last 60 s (`drivers:lastseen`). The decision is made in the cancel transaction: no invoice and `invoiceSynced = true`.
+- One transaction: `Cancelled`, `active = false`, `closedAt`, `cancelledBy`, `cancellationFeePayer`, `invoiceSynced` + audit. **Who pays is decided here, once**, and stored in `cancellationFeePayer` (`passenger`, `driver`, or absent for no fee), so the sweep never has to decide again:
+  - No driver assigned (`Created`, `Pending`) → no fee.
+  - A driver was assigned → the canceller pays their fee (`cancellationPassengerFees` or `cancellationDriverFees`), except in the two cases below.
+  - **Vanished driver.** A passenger who cancels in `WaitingDriver` or `DriverArrived` pays no fee if the driver was not seen in the last 60 s (`drivers:lastseen`).
+  - **Passenger no-show.** A driver who cancels in `DriverArrived` after `waitingMinutesIncluded` has passed (counted from the `DriverArrived` audit time, as in §5.2) pays **no fee**; the passenger pays `cancellationPassengerFees` instead (`cancellationFeePayer = passenger`). `GET /rides/active` gives the driver `noShowCancelAt`, so the app can show when the free cancel starts.
+- If `cancellationFeePayer` is set → `invoiceSynced = false`, then `Invoice.createCancellation(ride)` creates the invoice for that payer. Otherwise `invoiceSynced = true`.
+- If a driver was assigned → push `ride.cancelled` to the other party. If the ride was `Pending` → push `ride.closed` to the notified drivers.
 
 **Admin force close** `POST /admin/rides/:id/close` (Manager, Content; FR-ADM-10): the way out for a ride that nobody else can move. Examples are a driver who lost their phone, was blocked or left after pickup.
 - Allowed from **any active status**. One transaction: `Cancelled`, `active = false`, `closedAt`, `cancelledBy = admin` + audit (`actor = Admin`, `actorId` = admin ID).
-- **No fee for anyone.** If the ride had reached `Ongoing`, its Draft invoice is deleted with `Invoice.deleteDraft(rideId)` (`invoiceSynced = false` until that call succeeds). A no-op if no Draft exists. Otherwise `invoiceSynced = true`.
+- **No fee for anyone.** If the ride had reached `Ongoing`, its Ride invoice is **voided** with `Invoice.voidDraft(ride)` (`invoiceSynced = false` until that call succeeds). Otherwise `invoiceSynced = true`.
+- **Void, not delete.** `createDraft` runs after the `Ongoing` commit, so it can still be in flight when the admin closes the ride. If the close deleted the Draft, a late `createDraft` could insert a Draft afterwards. A Draft can never be paid, so the passenger would be blocked for good (FR-RID-2). Instead, `voidDraft` **upserts** the `(rideId, Ride)` row with status `Void`: it turns an existing Draft into `Void`, or inserts a `Void` row (zero amounts) if none exists yet. A late `createDraft` (or `finalize`) then hits the unique `(rideId, type)` key and does nothing. `Void` is final and never counted as unpaid.
 - Push `ride.cancelled` (`cancelledBy = admin`) to the passenger and to the driver, if any. If the ride was `Pending` → push `ride.closed` to the notified drivers.
 - Logged at warn level.
 
@@ -262,10 +267,10 @@ sequenceDiagram
 
 **Sweep job** (the only background job): every **5 minutes**, Ride loads the rides with `invoiceSynced = false` (a partial index makes this cheap). There is no time window, so a long MySQL or process outage is repaired too. For each ride it calls the same idempotent method again, then sets `invoiceSynced = true`:
 - `Completed` or `Rated` → `finalize`
-- `Cancelled` by the passenger or driver → `createCancellation`
-- `Cancelled` by an admin → `deleteDraft`
+- `Cancelled` with `cancellationFeePayer` set → `createCancellation`
+- `Cancelled` by an admin → `voidDraft`
 
-An existing invoice (or a missing Draft) makes each call a no-op. This repairs the only gap of the direct-call design: a failure or restart between the Mongo commit and the MySQL write. While that gap is open (at most about 5 minutes, and only after a failure), the passenger could request another ride without the unpaid-invoice block. That is accepted for v1. Each repair is logged at warn level.
+An existing invoice (or an existing `Void` row) makes each call a no-op. This repairs the only gap of the direct-call design: a failure or restart between the Mongo commit and the MySQL write. While that gap is open (at most about 5 minutes, and only after a failure), the passenger could request another ride without the unpaid-invoice block. That is accepted for v1. Each repair is logged at warn level.
 
 ---
 
@@ -279,15 +284,18 @@ stateDiagram-v2
     [*] --> Pending: createCancellation
     Draft --> Paid: finalize, cash
     Draft --> Pending: finalize, online
-    Draft --> [*]: deleteDraft (ride force-closed by an admin)
+    [*] --> Void: voidDraft, no Draft yet (ride force-closed by an admin)
+    Draft --> Void: voidDraft (ride force-closed by an admin)
     Pending --> Paid: payment succeeded
 ```
+
+`createDraft` and `finalize` change only a `Draft` row (or insert one if none exists); they leave a `Void`, `Pending` or `Paid` row untouched. **`Paid` and `Void` are final.** `Void` is not unpaid (FR-RID-2), is excluded from report totals, and is never paid.
 
 - `total = round2(acceptedPrice + extraWaitingMinute × extraWaitingMinutePrice)` (Cancellation: `total = fee`)
 - `discount = round2(min(total × discountPercentage / 100, cappedDiscount))` (0 without a promotion; always 0 for Cancellation)
 - `vat = round2((total − discount) × vatRate)`; `vatRate` comes from config and is **stored on the invoice**. It applies to both invoice types.
 - `grandTotal = total − discount + vat`
-- Amounts are frozen once the invoice leaves Draft. **Paid is final.**
+- Amounts are frozen once the invoice leaves Draft.
 
 **Money rule (one rule everywhere).** All money has 2 decimals. In MongoDB it is stored as `Number`, and in MySQL as `DECIMAL(10,2)`.
 - Input: admin-entered prices, fees and `cappedDiscount`, and driver offers, must have at most 2 decimals, else `422`.
@@ -315,7 +323,7 @@ One transaction per attempt. It links to its invoice(s) through `invoice_payment
 2. If an invoice is linked to a **Pending** transaction:
    - **Same invoice set, session still open** → return its `paymentUrl` (resume). Done.
    - **No session yet and the transaction is younger than 60 s** → `409 PAYMENT_STARTING`. The first request is still inside `createSession` (step 4), so the app retries after a moment. This stops a double click from opening two sessions.
-   - **Session window passed** (`sessionExpiresAt` + 5 min) **or no session was created within 60 s** → leave the transaction and resolve the old attempt: ask `PaymentGateway.getStatus`. Paid → apply it as a success webhook (§6.4) and stop. Otherwise → `Rejected` (`expired`), call `expireSession` (best effort), and start again at step 1.
+   - **Session expired** (`sessionExpiresAt` has passed; there is no grace period) **or no session was created within 60 s** → leave the transaction and resolve the old attempt: ask `PaymentGateway.getStatus`. Paid → apply it as a success webhook (§6.4) and stop. Otherwise → `Rejected` (`expired`), call `expireSession` (best effort), and start again at step 1. No grace is needed: `getStatus` is authoritative once the session has expired, and a capture that still lands later arrives as a webhook and is handled by §6.4 (`Rejected → Paid`, or a refund).
    - **Different set, session still open** → `409` ("a payment for one of these invoices is in progress").
 3. Insert a `Pending` transaction (`amount = Σ grandTotal`, `sessionExpiresAt = now + 30 min`) and its links, then commit.
 4. Call `PaymentGateway.createSession(transactionId, amount, sessionExpiresAt)` **outside** the MySQL transaction, with a 30 s timeout (well under the 60 s of step 2). The `transactionId` is the client reference and the idempotency key. Save `gatewayReference` and `paymentUrl`, and return the URL. If the call fails → `Rejected` (`error`) and `502`.
@@ -374,6 +382,8 @@ Cards contain a name, a picture and car details (for drivers), never mobile numb
   - Passenger / driver claims: `sub = userId`, `profileId`, `role = passenger | driver`, `aud = app`.
   - Admin claims: `sub = adminId`, `role`, `aud = admin`.
 - Guards: `AppAuthGuard` (`aud = app`, optional role) and `AdminAuthGuard` + `@Roles(...)` (FR-ADM-7).
+- **Admins are checked against the database, not the token.** `AdminAuthGuard` loads the admin by `sub` through a 60 s in-memory cache and checks `@Roles(...)` against the **stored** role; the token's `role` claim is only a hint for the Admin app's menus. A missing admin gets `401`. Updating or deleting an admin evicts their cache entry, so a removed or demoted admin loses their rights at once (one instance).
+- **The last Manager is protected.** Deleting or demoting the last Manager answers `409 LAST_MANAGER`. Role changes and deletes of admins run one at a time behind an in-process lock (one instance), so two Managers cannot demote each other at the same moment and leave none.
 - **Blocked users:** the app guard checks `isActive` through a 60 s in-memory cache. `block` evicts the cache entry, Admin removes a blocked driver from `drivers:geo` / `drivers:lastseen` (so they are not notified any more), and Admin closes the user's SSE streams. A blocked user is locked out at once, or within 60 s at most. A blocked driver's active ride is closed by an admin (§5.3).
 - **Register** writes `Users` and the profile in **one Mongo transaction**. Before the unique check, `mobile` is normalised: digits only, with no leading `0`.
 - **Ownership (NFR-6):** every query filters by the token's `profileId`, and every ride status change includes `passenger = me` or `driver = me` in its condition.

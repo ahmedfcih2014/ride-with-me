@@ -137,10 +137,11 @@ General for now (any passenger can use any code); expected to evolve (validity d
 - status ENUM [Created, Pending, WaitingDriver, DriverArrived, Ongoing, Arrived, Completed, Cancelled, Rated]
 - active Boolean, true from `Created` until `Completed` or `Cancelled`
 - cancelledBy ENUM [passenger, driver, admin], nullable; `admin` = force-closed by an admin (no fee)
+- cancellationFeePayer ENUM [passenger, driver], absent when no fee is charged; decided in the cancel transaction. Usually the canceller; `passenger` when a driver cancels a no-show (in `DriverArrived` after `waitingMinutesIncluded`). Tells `createCancellation` and the sweep who owes the Cancellation invoice.
 - createdAt Date
 - updatedAt Date
 - closedAt Date, nullable; set on `Completed` or `Cancelled`
-- invoiceSynced Boolean, absent while the ride is active. Set on close: `false` when an Invoice call is needed (finalize, cancellation fee, or deleting the Draft of a force-closed ride), `true` when none is. Set to `true` once the call succeeds. The sweep job picks rides with `invoiceSynced = false`.
+- invoiceSynced Boolean, absent while the ride is active. Set on close: `false` when an Invoice call is needed (finalize, cancellation fee, or voiding the ride invoice of a force-closed ride), `true` when none is. Set to `true` once the call succeeds. The sweep job picks rides with `invoiceSynced = false`.
 
 ## RideOffer
 - id ObjectID
@@ -177,14 +178,14 @@ Money columns are `DECIMAL(10,2)`; IDs are ULIDs stored as `CHAR(26)`; Mongo IDs
 ## Invoice
 - id ULID
 - rideId String
-- profileId String, the profile that owes the invoice (passenger for Ride invoices, the cancelling passenger or driver for Cancellation invoices)
+- profileId String, the profile that owes the invoice (passenger for Ride invoices; `Ride.cancellationFeePayer` for Cancellation invoices)
 - type ENUM [Ride, Cancellation]
 - total Number, vat excluded; Ride: round2(`acceptedPrice` + `extraWaitingMinute` x `extraWaitingMinutePrice`); Cancellation: the fee
 - discount Number, vat excluded, = round2(min(`total` x `discountPercentage` / 100, `cappedDiscount`)) from `Ride.promotionSnapshot`, 0 if none (always 0 for Cancellation)
 - vatRate Number, the configured rate at the time the amounts were computed
 - vat Number, = round2((`total` - `discount`) x `vatRate`)
 - grandTotal Number, = (total - discount) + vat
-- status ENUM [Draft, Pending, Paid]: Draft from ride started until completed (Ride invoices only); Paid is final. The Draft of a ride force-closed by an admin is deleted.
+- status ENUM [Draft, Pending, Paid, Void]: Draft from ride started until completed (Ride invoices only); Paid is final. Void = the ride was force-closed by an admin: the Draft is turned into Void, or a Void row with zero amounts is inserted if no Draft exists yet, so a late `createDraft` is a no-op. Void is final and never counted as unpaid.
 - paymentMethod ENUM [cash, online], copied from `Ride.paymentMethod`; always `online` for Cancellation invoices
 - createdAt Datetime
 - updatedAt Datetime

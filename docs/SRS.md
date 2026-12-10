@@ -107,7 +107,7 @@ Requirement IDs: `FR-<module>-<n>`. Priority: **M** = Must, **S** = Should.
 | FR-DRV-4 | Driver shall receive ride requests (SSE) from passengers within range. | M |
 | FR-DRV-5 | Driver shall be able to submit a price offer for a pending ride request while online (seen in the last 60 s) and not on an active ride. The offer shall have at most 2 decimals and shall be rejected if it is lower than `minOffer = ceil2(milePrice × distanceMile)` (from the ride type snapshot). An offer not accepted within **15 minutes** expires. When the driver is accepted on another ride or goes offline, their open offers are withdrawn and the passengers are notified (SSE). | M |
 | FR-DRV-6 | Driver shall be able to mark: arrived at pickup, ride started, arrived at drop-off, ride completed. | M |
-| FR-DRV-7 | Driver shall be able to cancel an assigned ride; an unpaid **Cancellation** invoice for `cancellationDriverFees` (from the ride type snapshot) shall be created for the driver. | M |
+| FR-DRV-7 | Driver shall be able to cancel an assigned ride; an unpaid **Cancellation** invoice for `cancellationDriverFees` (from the ride type snapshot) shall be created for the driver. **Passenger no-show:** if the driver cancels in `DriverArrived` after `waitingMinutesIncluded` has passed since arriving, the driver pays no fee and the passenger is charged `cancellationPassengerFees` instead (per FR-RID-2 they must pay it before requesting a new ride). | M |
 
 ### 3.4 Ride (RID)
 | ID | Requirement | P |
@@ -159,7 +159,7 @@ Solid lines: cancel by the passenger (from `Created` to `DriverArrived`) or the 
 | FR-INV-7 | Passenger shall be able to list their invoices and view details. | M |
 | FR-INV-8 | Passenger shall be able to pay unpaid invoices online, **one at a time**. | M |
 | FR-INV-9 | Invoice and transaction writes shall be atomic (MySQL transactions). | M |
-| FR-INV-10 | On ride cancelled with a driver assigned, the system shall create a **Cancellation** invoice (`type = Cancellation`, `profileId` = the cancelling passenger or driver, status **Pending**, `paymentMethod = online`, no discount) for the matching cancellation fee. | M |
+| FR-INV-10 | On ride cancelled with a driver assigned, the system shall create a **Cancellation** invoice (`type = Cancellation`, `profileId` = the profile that pays the fee: normally the cancelling passenger or driver, or the passenger on a no-show (FR-DRV-7), status **Pending**, `paymentMethod = online`, no discount) for the matching cancellation fee. | M |
 | FR-INV-11 | Driver shall be able to list their Cancellation invoices and **settle** them online: one, several, or all unpaid ones in a single payment. One PaymentTransaction covers all selected invoices; on success they are all marked **Paid** atomically. | M |
 | FR-INV-12 | Unpaid Cancellation invoices shall **not** block a driver from going online, receiving requests, or submitting offers. | M |
 | FR-INV-13 | A payment session shall expire after 30 minutes. An invoice may be in only one open payment attempt at a time; asking to pay the same invoice(s) again returns the same link while the session is open, or asks the app to retry while the session is still being created. A rejected or expired attempt leaves the invoice Pending, and a new attempt may be started. A payment captured but not applicable (wrong amount, or invoice already paid) shall be refunded, never more than once (the transaction ID is the refund idempotency key). The payer is notified of the refund only when it succeeds; a failed refund is shown as "refund owed" (FR-ADM-5). Paid invoices never change. | M |
@@ -173,11 +173,11 @@ Solid lines: cancel by the passenger (from `Created` to `DriverArrived`) or the 
 | FR-ADM-3 | View passengers and drivers, and block/unblock them. A blocked driver is removed from the nearest-driver search at once. | Manager, Content | M |
 | FR-ADM-4 | View rides (list, filter by status/date, details). | Manager, Content | M |
 | FR-ADM-5 | Reports on invoices and payments (by date range, status, payment method, totals), including a "refund owed" filter (captured but not applicable, refund not done). After refunding by hand at the provider, an admin can mark such a payment as refunded, which removes it from the filter. | Manager, Accountant | M |
-| FR-ADM-6 | CRUD for admin accounts and assignment of roles. The first Manager is created by a seed at startup from environment variables. | Manager | M |
-| FR-ADM-7 | Each admin endpoint shall enforce role-based access. | — | M |
+| FR-ADM-6 | CRUD for admin accounts and assignment of roles. The first Manager is created by a seed at startup from environment variables. The last Manager cannot be deleted or demoted (`409`). | Manager | M |
+| FR-ADM-7 | Each admin endpoint shall enforce role-based access, using the admin's **stored** role (not the one in the token). A deleted or demoted admin loses their rights at once. | — | M |
 | FR-ADM-8 | Upgrade/downgrade a passenger's or driver's ProfileLevel. | Manager, Accountant | M |
 | FR-ADM-9 | CRUD for promotions (code, discount percentage, capped discount). | Manager, Accountant | M |
-| FR-ADM-10 | Close (cancel) any active ride from any status, with no fee for anyone. A Draft invoice of the ride is deleted. Both parties are notified (SSE). | Manager, Content | M |
+| FR-ADM-10 | Close (cancel) any active ride from any status, with no fee for anyone. The ride's invoice is **voided** (status `Void`, final, never counted as unpaid); a Draft that is created late is voided too, so a force-closed ride can never block the passenger. Both parties are notified (SSE). | Manager, Content | M |
 
 ### 3.7 Real-Time & Events Summary
 | Type | Trigger | Consumer / Effect |
@@ -190,8 +190,8 @@ Solid lines: cancel by the passenger (from `Created` to `DriverArrived`) or the 
 | SSE | Online payment needed / succeeded / failed / refunded | Payer receives the payment link and the result |
 | Call | Ride started | Ride calls Invoice: create Draft invoice |
 | Call | Ride completed | Ride calls Invoice: finalize; online payment started if paid online |
-| Call | Ride cancelled (driver assigned) | Ride calls Invoice: unpaid Cancellation invoice for the cancelling user |
-| Call | Ride closed by an admin after start | Ride calls Invoice: delete the Draft invoice |
+| Call | Ride cancelled (driver assigned) | Ride calls Invoice: unpaid Cancellation invoice for the fee payer (the canceller, or the passenger on a no-show) |
+| Call | Ride closed by an admin after start | Ride calls Invoice: void the ride invoice |
 
 Ride calls Invoice in process, right after its own commit. Calls are idempotent, and a sweep job repeats failed ones ([Architecture §5](ARCHITECTURE.md#5-ride-flows)).
 
@@ -217,7 +217,7 @@ Rules:
 - DR-8. `Ride.paymentMethod` (`cash` | `online`) is chosen at request time and copied to `Invoice.paymentMethod`.
 - DR-9. `Ride.promotionSnapshot` keeps the promotion as it was at request time, so later promotion changes do not affect existing rides.
 - DR-10. Invoice IDs and PaymentTransaction IDs are ULIDs; `rideId` / `profileId` reference Mongo ObjectIDs as strings. Outside the Account module, passengers and drivers are identified by their profile ID.
-- DR-11. `Invoice.type` is `Ride` or `Cancellation`; `Invoice.profileId` is the profile that owes it. Any unpaid invoice of a passenger blocks new ride requests (FR-RID-2); a driver's unpaid invoices block nothing and are settled by the driver (FR-INV-11, FR-INV-12). A ride has at most one invoice of each type.
+- DR-11. `Invoice.type` is `Ride` or `Cancellation`; `Invoice.profileId` is the profile that owes it. Any unpaid invoice of a passenger blocks new ride requests (FR-RID-2); a driver's unpaid invoices block nothing and are settled by the driver (FR-INV-11, FR-INV-12). A ride has at most one invoice of each type. `Invoice.status` is `Draft`, `Pending`, `Paid` or `Void`; "unpaid" means `Draft` or `Pending`. `Paid` and `Void` are final.
 - DR-12. A PaymentTransaction may be linked to several invoices (driver settlement), and an invoice to several transactions (one per attempt), through `invoice_payment_transaction`; the transaction's `amount` equals the sum of its invoices' `grandTotal`.
 - DR-13. Monetary values: `total` and `discount` exclude VAT; `vat = (total − discount) × vatRate`; `grandTotal = (total − discount) + vat`.
 - DR-14. All money has 2 decimals: entered values have at most 2, computed values are rounded (`round2`, or `ceil2` for the minimum offer). MongoDB stores money as `Number` under this rule; MySQL uses `DECIMAL(10,2)`.
@@ -274,7 +274,7 @@ Rules:
 | OI-2 | Ride had no field for offers, cancellation actor/reason, status timestamps, or payment method. | Offers → `RideOffer` documents. Status timestamps and cancellation actor → `RideStatusAudit` documents (no cancellation reason). Payment method → `Ride.paymentMethod` ENUM [cash, online]. |
 | OI-9 | Is a driver offer time-limited? | Yes: an unaccepted offer expires after 15 minutes (MongoDB TTL). The accepted offer is kept forever. If no offer is accepted, the passenger can cancel the ride (no automatic ride timeout in v1). |
 | OI-10 | Typos in DATA_MODEL.md; `Point.lat/lng` typed as String. | Typos fixed. `lat/lng` stay String on purpose, to avoid losing precision. |
-| OI-4 | Where pending cancellation fees are stored. | A cancellation after driver assignment creates an unpaid `Cancellation` invoice for the cancelling passenger or driver (FR-RID-9, FR-DRV-7, FR-INV-10). Drivers are not blocked; they settle their invoices one or many at a time (FR-INV-11, FR-INV-12). |
+| OI-4 | Where pending cancellation fees are stored. | A cancellation after driver assignment creates an unpaid `Cancellation` invoice for the cancelling passenger or driver, or for the passenger on a no-show (FR-RID-9, FR-DRV-7, FR-INV-10). Drivers are not blocked; they settle their invoices one or many at a time (FR-INV-11, FR-INV-12). |
 | OI-6 | Forget-password mechanism. | OTP sent through an SMS gateway interface; v1 uses a fake gateway that logs the OTP (FR-IDN-6). |
 | OI-7 | Discount source. | New `Promotion` document (`code`, `discountPercentage`, `cappedDiscount`), general for now and expected to evolve (FR-RID-1, FR-INV-2, FR-ADM-9). |
 | OI-8 | How ProfileLevel is assigned/upgraded. | Default level on registration; upgraded/downgraded manually by a Manager or Accountant admin (FR-ADM-8). |
