@@ -6,7 +6,7 @@ Served by the Realtime module, in memory (one backend instance). After a reconne
 3. On passenger accept an offer, notify the chosen driver and close the ride for the other notified drivers
 4. On driver arrived to pickup or start/complete the ride notify passenger
 5. On ride cancelled, notify the other party (both parties when an admin closes the ride)
-6. On online payment needed/succeeded/failed/refunded, notify the payer
+6. On online payment needed/succeeded/failed/refunded, notify the payer (refunded only when the refund succeeds)
 
 # Ride → Invoice (in-process calls)
 No message bus: Ride calls Invoice right after its own database commit. Every call is idempotent, and a sweep job every 5 minutes repeats any call that failed (rides with `invoiceSynced = false`). See [Architecture §5](ARCHITECTURE.md#5-ride-flows).
@@ -20,8 +20,8 @@ No message bus: Ride calls Invoice right after its own database commit. Every ca
 Full list with paths: [Architecture §9](ARCHITECTURE.md#9-api-endpoints).
 
 1. Admin:
-    - CRUD for lookups + Caching (Will read through cache); delete is soft (`isActive = false`)
-    - Reporting for payment & invoices (Accountant management), incl. "refund owed"
+    - CRUD for lookups + Caching (Will read through cache); delete is soft (`isActive = false`): existing records keep it, new writes reject it (422)
+    - Reporting for payment & invoices (Accountant management), incl. "refund owed" and marking a manual refund as done
     - Users management (view + block/unblock; a blocked driver leaves the search at once)
         1. Passengers
         2. Drivers
@@ -39,7 +39,7 @@ Full list with paths: [Architecture §9](ARCHITECTURE.md#9-api-endpoints).
         3. Reset password with the reset token
     - Profile, passenger/driver: Get, Update
 3. Lookups (read only for the apps)
-    - List countries, ride types, car types, car makes
+    - List countries, ride types, car types, car makes (active entries only, for dropdowns / radio buttons)
 4. Ride
     - My Rides (list & details)
     - Request Ride
@@ -73,6 +73,8 @@ Hints [business rules/logic]:
     1. Passenger not blocked
     2. Passenger not on an active ride
     3. Passenger hasn't any unpaid invoice
+    4. Ride type is active (else 422)
+    5. Created → Pending only if still Created; if the passenger cancelled meanwhile, notify no driver and answer 409
 - Offer
     1. Ride still pending, driver was notified of it, price >= minimum (2 decimals max)
     2. Driver online (seen in the last 60 s) and not on an active ride

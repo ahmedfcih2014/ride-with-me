@@ -13,7 +13,7 @@ Each entity is read and written only by its owning backend module ([Architecture
 
 **Money rule.** All money has 2 decimals. In MongoDB it is stored as `Number` (`milePrice`, fees, `cappedDiscount`, `acceptedPrice`, `RideOffer.price`), and in MySQL as `DECIMAL(10,2)`. Entered values must have at most 2 decimals. Computed values go through `round2`, or `ceil2` for the minimum offer ([Architecture §6.1](ARCHITECTURE.md#61-invoice)).
 
-**Lookups are soft-deleted.** Every lookup has `isActive Boolean` (default true). "Delete" sets it to false, so rides and profiles never point at a missing document. The apps list only active entries.
+**Lookups are soft-deleted.** Every lookup has `isActive Boolean` (default true). "Delete" sets it to false, so rides and profiles never point at a missing document. Existing references are kept and stay readable. The apps list only active entries, and a new write that sends an inactive entry (RideType on request, Country on register, CarMake / CarType on a driver profile update) gets `422`; a field that is not changed is not checked.
 
 **Seed.** The backend creates the first Manager admin (from env vars) and a default ProfileLevel on start, if they are missing ([Architecture §10](ARCHITECTURE.md#10-deployment-code-layout-logging)).
 
@@ -203,7 +203,7 @@ One row per online payment attempt.
 - failureReason ENUM [rejected, expired, error, captured_not_applicable], nullable
 - createdAt Datetime
 - completedAt Datetime, nullable; when it left Pending
-- refundedAt Datetime, nullable
+- refundedAt Datetime, nullable; set when the automatic refund succeeds (the `id` is its idempotency key), or when an accountant marks a manual refund (`POST /admin/payments/:id/mark-refunded`)
 
 ## invoice_payment_transaction
 Links each attempt to the invoice(s) it covers (one for a passenger payment, one or many for a driver settlement). Kept for every attempt, so failed ones stay traceable.

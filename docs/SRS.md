@@ -69,7 +69,7 @@ Out of scope for v1: in-app chat, scheduled rides, advanced promotion rules (val
 - A2. Distances are computed in miles (Google Maps).
 - A3. VAT rate is a system configuration value.
 - A4. One currency is used across the system.
-- A5. Ride price is the driver's offer accepted by the passenger (`acceptedPrice`). `milePrice × distanceMile` is the minimum allowed offer.
+- A5. Ride price is the driver's offer accepted by the passenger (`acceptedPrice`). `minOffer = ceil2(milePrice × distanceMile)` is the minimum allowed offer (DR-14).
 - A6. Ratings (`rateCar`, `rateDriver`) use a 1–5 scale.
 
 ---
@@ -112,7 +112,7 @@ Requirement IDs: `FR-<module>-<n>`. Priority: **M** = Must, **S** = Should.
 ### 3.4 Ride (RID)
 | ID | Requirement | P |
 |---|---|---|
-| FR-RID-1 | Passenger shall be able to request a ride by selecting a ride type, pickup point, drop-off point, payment method (`cash` or `online`), and optionally a promotion code. An unknown code shall be rejected; a valid one is stored with a `promotionSnapshot`. | M |
+| FR-RID-1 | Passenger shall be able to request a ride by selecting a ride type, pickup point, drop-off point, payment method (`cash` or `online`), and optionally a promotion code. An unknown code shall be rejected; a valid one is stored with a `promotionSnapshot`. An unknown or inactive ride type shall be rejected (`422`). If the passenger cancels while the request is still in progress, no driver is notified and the request is rejected (`409`). | M |
 | FR-RID-2 | A ride request shall be rejected if the passenger is blocked, already has an active ride, or has any unpaid invoice. | M |
 | FR-RID-3 | On creation, the ride shall store `rideTypeSnapshot` (a copy of the ride type's pricing at request time). | M |
 | FR-RID-4 | On request, the system shall notify (SSE) the nearest drivers: online, not on an active ride, and within **3 miles** of the pickup point (Redis GEO radius search). If none is found, the ride stays Pending and the passenger is notified (SSE); drivers who come online later do not receive rides already Pending. | M |
@@ -162,17 +162,17 @@ Solid lines: cancel by the passenger (from `Created` to `DriverArrived`) or the 
 | FR-INV-10 | On ride cancelled with a driver assigned, the system shall create a **Cancellation** invoice (`type = Cancellation`, `profileId` = the cancelling passenger or driver, status **Pending**, `paymentMethod = online`, no discount) for the matching cancellation fee. | M |
 | FR-INV-11 | Driver shall be able to list their Cancellation invoices and **settle** them online: one, several, or all unpaid ones in a single payment. One PaymentTransaction covers all selected invoices; on success they are all marked **Paid** atomically. | M |
 | FR-INV-12 | Unpaid Cancellation invoices shall **not** block a driver from going online, receiving requests, or submitting offers. | M |
-| FR-INV-13 | A payment session shall expire after 30 minutes. An invoice may be in only one open payment attempt at a time; asking to pay the same invoice(s) again returns the same link while the session is open, or asks the app to retry while the session is still being created. A rejected or expired attempt leaves the invoice Pending, and a new attempt may be started. A payment captured but not applicable (wrong amount, or invoice already paid) shall be refunded. Paid invoices never change. | M |
+| FR-INV-13 | A payment session shall expire after 30 minutes. An invoice may be in only one open payment attempt at a time; asking to pay the same invoice(s) again returns the same link while the session is open, or asks the app to retry while the session is still being created. A rejected or expired attempt leaves the invoice Pending, and a new attempt may be started. A payment captured but not applicable (wrong amount, or invoice already paid) shall be refunded, never more than once (the transaction ID is the refund idempotency key). The payer is notified of the refund only when it succeeds; a failed refund is shown as "refund owed" (FR-ADM-5). Paid invoices never change. | M |
 | FR-INV-14 | The payment webhook shall be acknowledged only after its result is saved (or when nothing had to change); on an internal error it shall fail so the gateway retries. | M |
 
 ### 3.6 Admin (ADM)
 | ID | Requirement | Role | P |
 |---|---|---|---|
-| FR-ADM-1 | CRUD for lookups: Country, CarType, CarMake, RideType, ProfileLevel. Delete is a soft delete (`isActive = false`); the default ProfileLevel cannot be deactivated. | Manager, Content | M |
+| FR-ADM-1 | CRUD for lookups: Country, CarType, CarMake, RideType, ProfileLevel. Delete is a soft delete (`isActive = false`); the default ProfileLevel cannot be deactivated. An inactive entry stays readable on the records that already reference it, but the apps list only active entries, and any new write that sends an inactive entry is rejected (`422`), see DR-15. | Manager, Content | M |
 | FR-ADM-2 | Lookups shall be served read-through from Redis cache; cache entries shall be invalidated on create/update/delete. | — | M |
 | FR-ADM-3 | View passengers and drivers, and block/unblock them. A blocked driver is removed from the nearest-driver search at once. | Manager, Content | M |
 | FR-ADM-4 | View rides (list, filter by status/date, details). | Manager, Content | M |
-| FR-ADM-5 | Reports on invoices and payments (by date range, status, payment method, totals), including a "refund owed" filter (captured but not applicable, refund not done). | Manager, Accountant | M |
+| FR-ADM-5 | Reports on invoices and payments (by date range, status, payment method, totals), including a "refund owed" filter (captured but not applicable, refund not done). After refunding by hand at the provider, an admin can mark such a payment as refunded, which removes it from the filter. | Manager, Accountant | M |
 | FR-ADM-6 | CRUD for admin accounts and assignment of roles. The first Manager is created by a seed at startup from environment variables. | Manager | M |
 | FR-ADM-7 | Each admin endpoint shall enforce role-based access. | — | M |
 | FR-ADM-8 | Upgrade/downgrade a passenger's or driver's ProfileLevel. | Manager, Accountant | M |
@@ -208,7 +208,7 @@ The full entity definitions are in [DATA_MODEL.md](DATA_MODEL.md). Summary:
 
 Rules:
 - DR-1. A ride keeps a `rideTypeSnapshot` so later price changes do not affect existing rides.
-- DR-2. `Ride.acceptedPrice` holds the accepted driver offer and is the base of the invoice; it must be ≥ `milePrice × distanceMile`.
+- DR-2. `Ride.acceptedPrice` holds the accepted driver offer and is the base of the invoice; it must be ≥ `minOffer = ceil2(milePrice × distanceMile)` (DR-14).
 - DR-3. `Ride.rateCar` and `Ride.rateDriver` are nullable until the passenger rates the ride.
 - DR-4. Driver live locations are kept only in Redis (GEO index keyed by driver profile ID), not in MongoDB. Whether a driver is on an active ride is decided by MongoDB (unique index on active rides per driver), not Redis.
 - DR-5. `Point.lat` / `Point.lng` are stored as String so no precision is lost; they are converted to numbers only for calculations.
@@ -221,7 +221,7 @@ Rules:
 - DR-12. A PaymentTransaction may be linked to several invoices (driver settlement), and an invoice to several transactions (one per attempt), through `invoice_payment_transaction`; the transaction's `amount` equals the sum of its invoices' `grandTotal`.
 - DR-13. Monetary values: `total` and `discount` exclude VAT; `vat = (total − discount) × vatRate`; `grandTotal = (total − discount) + vat`.
 - DR-14. All money has 2 decimals: entered values have at most 2, computed values are rounded (`round2`, or `ceil2` for the minimum offer). MongoDB stores money as `Number` under this rule; MySQL uses `DECIMAL(10,2)`.
-- DR-15. Lookups are soft-deleted (`isActive = false`), never removed, because rides and profiles reference them.
+- DR-15. Lookups are soft-deleted (`isActive = false`), never removed, because rides and profiles reference them. Existing references are kept and stay readable. New writes accept only active entries: a ride request with an inactive RideType, a register with an inactive Country, and a driver profile update with an inactive CarMake or CarType are rejected (`422`). A field that is not changed is not checked.
 - DR-16. `Ride.invoiceSynced` records whether the Invoice call due at close has succeeded; the sweep job repeats the call for rides where it is `false`.
 ---
 
@@ -268,7 +268,7 @@ Rules:
 ### 7.1 Resolved
 | # | Issue | Decision |
 |---|---|---|
-| OI-1 | Driver offer vs `milePrice`: which one is used? | `milePrice × distanceMile` is the minimum offer. The accepted offer (`acceptedPrice`) is used in the invoice. |
+| OI-1 | Driver offer vs `milePrice`: which one is used? | `minOffer = ceil2(milePrice × distanceMile)` is the minimum offer. The accepted offer (`acceptedPrice`) is used in the invoice. |
 | OI-3 | No rating fields. | Added `rateCar` and `rateDriver` to Ride. |
 | OI-5 | Driver location not in data model. | Stored in Redis GEO index, used for the 3-mile search. |
 | OI-2 | Ride had no field for offers, cancellation actor/reason, status timestamps, or payment method. | Offers → `RideOffer` documents. Status timestamps and cancellation actor → `RideStatusAudit` documents (no cancellation reason). Payment method → `Ride.paymentMethod` ENUM [cash, online]. |

@@ -88,7 +88,7 @@ An arrow means "calls an exported service method of". There are **no cycles**. E
 | **Ride** | `Ride`, `RideOffer`, `RideStatusAudit` (Mongo); `drivers:geo`, `drivers:lastseen` (Redis) | Driver online/offline/location, nearest-driver search, ride request, offers, accept, status changes, cancel, admin force close, rate, the sweep job (§5.3). |
 | **Invoice** | `Invoice`, `PaymentTransaction`, `invoice_payment_transaction` (MySQL) | Draft, finalize and cancellation invoices; pay, settle, webhook. Gets everything it needs about a ride as method arguments and **never calls Ride**. |
 | **Admin** | Nothing | All `/admin/*` endpoints and their role checks; calls the other modules. |
-| Lookup | Lookup collections (Mongo) + Redis cache | Read-through cached reads, CRUD with cache invalidation (FR-ADM-1, 2). Delete is a soft delete (`isActive = false`), because rides and profiles reference lookups. |
+| Lookup | Lookup collections (Mongo) + Redis cache | Read-through cached reads, CRUD with cache invalidation (FR-ADM-1, 2). Delete is a soft delete (`isActive = false`), because rides and profiles reference lookups. An inactive entry stays readable through the records that already reference it, but it is never offered again: the app lists (`GET /lookups/*`) return only active entries, and a write that sends an inactive or unknown ID gets `422` (§5.1, "Inactive lookups"). |
 | Promotion | `Promotion` (Mongo) | CRUD; `findByCode` for ride requests. |
 | Realtime | Open SSE connections (in memory) | `GET /api/events`; `push(profileId, event, data)`; `disconnect(userId)`. |
 | Integrations | Nothing | `MapsGateway.routeDistanceMiles`, `PaymentGateway` (§6.4), `SmsGateway.send` (fake in v1). Each is an interface, so the implementation can be swapped. |
@@ -167,13 +167,16 @@ sequenceDiagram
     break unpaid invoice
         R-->>P: 409
     end
-    R->>R: ride type, promotion (422 if unknown), Maps distance (503 on timeout)
+    R->>R: ride type (422 if unknown or inactive), promotion (422 if unknown), Maps distance (503 on timeout)
     R->>R: insert Ride Created, active=true + audit
     break unique (passenger, active) violated
         R-->>P: 409 already has an active ride
     end
     R->>R: nearest drivers (§4)
-    R->>R: status Pending, notifiedDrivers = ids + audit
+    R->>R: Ride where id and status=Created → Pending, notifiedDrivers = ids + audit
+    break no match (the passenger cancelled meanwhile)
+        R-->>P: 409, no driver notified
+    end
     R->>RT: push each driver ride.requested (or passenger ride.no_drivers)
     R-->>P: 201
 
@@ -193,6 +196,8 @@ sequenceDiagram
     end
 ```
 
+- **`Created → Pending` is conditional.** Since a passenger may cancel from `Created` (§5.3), the request moves the ride to `Pending` only if it is still `Created`. If the update matches nothing, the ride was cancelled meanwhile: no driver is notified and the request answers `409`. Any offer on such a ride also gets `409`, because the ride is not `Pending`.
+- **Inactive lookups.** A new write must reference only active lookups: a ride request with an inactive RideType, a register with an inactive Country, and a driver profile update with an inactive CarMake or CarType all get `422`. A field that is not sent (or sent unchanged) is not checked, so a profile that already points at an inactive entry keeps it and still shows it.
 - **One offer per driver per ride** (unique `(ride, driver)`); a new offer replaces the old one.
 - **Only free, online drivers can offer.** Offer submit checks that the driver is in `drivers:lastseen` (seen within 60 s) and has no active ride. When a driver is accepted on one ride, their open offers on other rides are deleted in the same transaction and those passengers get `ride.offer_withdrawn`. An offer that races past these checks is still stopped by the unique `(driver, active)` index on accept.
 - **`minOffer = ceil2(milePrice × distanceMile)`** (money rule, §6.1). It is sent in `ride.requested`.
@@ -298,6 +303,7 @@ stateDiagram-v2
     Pending --> Rejected: failure / expired / no session / captured but not applicable
     Rejected --> Paid: late success, invoices still Pending
     Rejected --> Refunded: captured but not applicable, refund ok
+    Rejected --> Refunded: marked refunded by an accountant (manual refund)
 ```
 
 One transaction per attempt. It links to its invoice(s) through `invoice_payment_transaction`, so failed attempts stay traceable (Report 2 N1). It succeeds or fails for **all** its invoices together (FR-INV-11).
@@ -321,10 +327,11 @@ Since a Pending (unpaid) invoice blocks the passenger, every abandoned attempt i
 1. `PaymentGateway.verifyWebhook` checks the signature (invalid → `401`). It returns `{ transactionId, kind: success | failure | expired, capturedAmount }`.
 2. MySQL transaction: lock the transaction row.
    - **success**, status `Pending` or `Rejected`, `capturedAmount = amount`, and every linked invoice still `Pending` → transaction `Paid`; invoices `Paid` (`paidAt`). Push `payment.succeeded`.
-   - **success** otherwise (wrong amount, or an invoice already paid by another attempt) → `Rejected` (`captured_not_applicable`). After commit, call `refund`. If it succeeds → `Refunded`; if it fails → error log for the accountant. Push `payment.refunded`.
+   - **success** otherwise (wrong amount, or an invoice already paid by another attempt) → `Rejected` (`captured_not_applicable`). After commit, call `refund` with the `transactionId` as the **idempotency key**, so a repeated `success` webhook for the same transaction (which runs this branch again as a retry) can never refund twice. If it succeeds → `Refunded` (`refundedAt`) and push `payment.refunded`. If it fails → no push, error log for the accountant; the row is "refund owed".
    - **failure / expired** while `Pending` → `Rejected`. Push `payment.failed`.
    - Anything else (already `Paid` or `Refunded`, duplicate delivery) → no change.
 3. Answer `200` only after the MySQL transaction commits, or when nothing had to change (no-op, duplicate). On any internal error (MySQL down, handler throws) answer `500`, so the provider retries. The handler is idempotent, so a retry is safe. A failed refund after the commit still gets `200`; it is logged and shown as "refund owed" in the admin report (FR-ADM-5).
+4. **Clearing "refund owed".** After refunding by hand at the provider, an Accountant or Manager calls `POST /admin/payments/:id/mark-refunded`. It is allowed only for a "refund owed" row (`Rejected`, `capturedAmount` set, `refundedAt` null), else `409`. It sets `Refunded` and `refundedAt`, and is logged at warn level with the admin ID. No push is sent.
 
 ### 6.5 Payment provider requirements
 Any provider with a **hosted checkout page** works if it supports: a client reference on the session, a session expiry, signed webhooks, a status query by session, and refunds. Stripe Checkout fits, for example; the choice is made at implementation time. Local development uses a **fake gateway** (a simple page that calls the webhook with success or failure).
@@ -354,7 +361,7 @@ Any provider with a **hosted checkout page** works if it supports: a client refe
 | `ride.driver_arrived`, `ride.started`, `ride.completed` | Passenger | rideId, status |
 | `ride.cancelled` | The other party (both parties when an admin closes the ride) | rideId, cancelledBy |
 | `payment.required` | Payer | transactionId, invoiceIds, amount, paymentUrl |
-| `payment.succeeded`, `payment.failed`, `payment.refunded` | Payer | transactionId, invoiceIds |
+| `payment.succeeded`, `payment.failed`, `payment.refunded` | Payer | transactionId, invoiceIds (`payment.refunded` only after the provider confirms the refund) |
 
 Cards contain a name, a picture and car details (for drivers), never mobile numbers.
 
@@ -393,12 +400,12 @@ All paths are under `/api`. Errors use `{ "code": "RIDE_NOT_PENDING", "message":
 |---|---|
 | Auth | `POST /auth/register`, `POST /auth/login`, `POST /auth/password/otp`, `POST /auth/password/otp/verify`, `POST /auth/password/reset`, `POST /admin/auth/login` |
 | Profile | `GET /me/profile`, `PATCH /me/profile` |
-| Lookups | `GET /lookups/countries`, `/lookups/ride-types`, `/lookups/car-types`, `/lookups/car-makes` |
+| Lookups | `GET /lookups/countries`, `/lookups/ride-types`, `/lookups/car-types`, `/lookups/car-makes` (active entries only) |
 | Driver | `POST /driver/online`, `PUT /driver/location`, `POST /driver/offline` |
 | Ride | `POST /rides`, `GET /rides/active`, `GET /rides`, `GET /rides/:id`, `GET /rides/requests` (driver), `POST /rides/:id/offers` (driver), `GET /rides/:id/offers` (passenger), `POST /rides/:id/offers/:offerId/accept`, `POST /rides/:id/arrived`, `/start`, `/dropoff`, `/complete` (driver), `POST /rides/:id/cancel`, `POST /rides/:id/rate` |
 | Invoice | `GET /invoices`, `GET /invoices/:id`, `POST /invoices/:id/pay` (passenger), `POST /invoices/settle` (driver), `POST /payments/webhook` |
 | Realtime | `GET /events` |
-| Admin | `/admin/lookups/:type` (CRUD; delete is soft), `/admin/promotions` (CRUD), `/admin/admins` (CRUD), `GET /admin/users`, `POST /admin/users/:id/block`, `POST /admin/users/:id/unblock`, `PATCH /admin/profiles/:id/level`, `GET /admin/rides`, `GET /admin/rides/:id`, `POST /admin/rides/:id/close`, `GET /admin/reports/invoices` (with a "refund owed" filter: `Rejected`, `capturedAmount` set, `refundedAt` null) |
+| Admin | `/admin/lookups/:type` (CRUD; delete is soft), `/admin/promotions` (CRUD), `/admin/admins` (CRUD), `GET /admin/users`, `POST /admin/users/:id/block`, `POST /admin/users/:id/unblock`, `PATCH /admin/profiles/:id/level`, `GET /admin/rides`, `GET /admin/rides/:id`, `POST /admin/rides/:id/close`, `GET /admin/reports/invoices` (with a "refund owed" filter: `Rejected`, `capturedAmount` set, `refundedAt` null), `POST /admin/payments/:id/mark-refunded` (Accountant, Manager) |
 
 Request and response shapes are written as NestJS DTOs and published with `@nestjs/swagger` at `/api/docs`. The code is the contract; there is no separate spec to keep in sync.
 
