@@ -65,3 +65,18 @@ None.
    - C4 before step 4 (cancel rules).
    - C1 before step 4 (Invoice + force close).
    - C2 before step 5 (payments).
+
+---
+
+## 4. Resolution (2026-12-10)
+All findings are applied in the docs and were re-checked against them. Where the report offered a choice, the decision is noted.
+
+| # | Status | Applied in | Decision |
+|---|---|---|---|
+| C1 | ✅ | ARCH §2.1, §5.3, §6.1; SRS FR-ADM-10, DR-11; DATA_MODEL `Invoice.status` | `voidDraft` upserts a final `Void` row; `Void` is never unpaid and excluded from report totals. |
+| C2 | ✅ | ARCH §6.3 step 2 | **No grace period**: resolve with `getStatus` as soon as `sessionExpiresAt` has passed. |
+| C3 | ✅ | ARCH §3, §8.1; SRS FR-ADM-6, FR-ADM-7 | Admin guard checks the stored role through the 60 s cache (evicted on change); `409 LAST_MANAGER` behind an in-process lock. |
+| C4 | ✅ | ARCH §5.3; SRS FR-DRV-7, FR-INV-10; DATA_MODEL `Ride.cancellationFeePayer` | **The passenger pays** `cancellationPassengerFees` on a no-show; the driver pays nothing. `noShowCancelAt` in `GET /rides/active`. |
+| Minor | ✅ | ARCH §2, §5.1, §6.2, §6.4, §7, §9; SRS FR-RID-1, FR-ADM-1, FR-ADM-5, FR-INV-13, DR-2, DR-15; DATA_MODEL | Inactive lookups `422`; conditional `Created → Pending`; refund idempotency key; `payment.refunded` only on success; `mark-refunded`; DR-2 aligned. |
+
+The simple v1 architecture is settled.

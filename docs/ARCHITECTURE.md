@@ -4,7 +4,7 @@
 |---|---|
 | Version | 1.0 (Draft) |
 | Related | [SRS](SRS.md), [Data Model](DATA_MODEL.md), [Functionalities](FUNCTIONALITIES.md), [Tech Stack](TECH_STACK.md) |
-| Answers | [Review Report 2](../reviews/REPORT_2.md), [Review Report 3](../reviews/REPORT_3_SIMPLE_ARCH.md), sized for this project |
+| Answers | [Review Report 2](../reviews/REPORT_2.md), [Review Report 3](../reviews/REPORT_3_SIMPLE_ARCH.md), [Review Report 4](../reviews/REPORT_4_SIMPLE_ARCH.md), sized for this project |
 
 How **Ride With Me** is built. The aim is the **simplest design that is still correct**: no lost invoices, no driver on two rides, no double payment, no data that only lives in a cache.
 
@@ -284,6 +284,8 @@ stateDiagram-v2
     [*] --> Pending: createCancellation
     Draft --> Paid: finalize, cash
     Draft --> Pending: finalize, online
+    [*] --> Paid: finalize, cash, no Draft yet (createDraft failed)
+    [*] --> Pending: finalize, online, no Draft yet (createDraft failed)
     [*] --> Void: voidDraft, no Draft yet (ride force-closed by an admin)
     Draft --> Void: voidDraft (ride force-closed by an admin)
     Pending --> Paid: payment succeeded
